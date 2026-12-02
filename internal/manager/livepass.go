@@ -153,7 +153,10 @@ func (diff *reconcileDiff) leaveToLive(proto string, live map[string]liveDuringP
 	}
 	for addr, e := range live {
 		if e.ban {
-			diff.shouldExist[addr] = e.d
+			// The entry is still owed the longest decision on the address.
+			if kept, ok := diff.shouldExist[addr]; !ok || !outlasts(kept, e.d) {
+				diff.shouldExist[addr] = e.d
+			}
 		} else {
 			delete(diff.shouldExist, addr)
 		}

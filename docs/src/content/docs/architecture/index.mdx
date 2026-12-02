@@ -173,7 +173,7 @@ This allows the bouncer to precisely identify and manage its own resources witho
 
 When processing a ban decision, the bouncer first checks its in-memory address cache:
 
-1. If the address is already in cache, the RouterOS API call is skipped entirely.
+1. If the address is already in cache, the RouterOS API call is skipped, unless the decision outlasts the entry the router holds: then one `set` by the cached id gives the entry the longer timeout.
 2. If the address is not in cache, try to add it directly (~1–3 ms).
 3. If RouterOS returns `already have such entry`, treat it as a device-level conflict, keep the connection open, find the existing entry, and update its timeout/comment.
 

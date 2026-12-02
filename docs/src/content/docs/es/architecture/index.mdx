@@ -173,7 +173,7 @@ Esto permite al bouncer identificar y gestionar con precisión sus propios recur
 
 Al procesar una decisión de ban, el bouncer consulta primero su caché de direcciones en memoria:
 
-1. Si la dirección ya está en la caché, la llamada a la API de RouterOS se omite por completo.
+1. Si la dirección ya está en la caché, la llamada a la API de RouterOS se omite, salvo que la decisión dure más que la entrada que tiene el router: entonces un `set` por el id en caché le da a la entrada el timeout más largo.
 2. Si la dirección no está en la caché, intenta añadirla directamente (~1–3 ms).
 3. Si RouterOS devuelve `already have such entry`, lo trata como un conflicto a nivel de dispositivo, mantiene la conexión abierta, localiza la entrada existente y actualiza su timeout/comentario.
 

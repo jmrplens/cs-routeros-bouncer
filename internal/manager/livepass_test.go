@@ -230,8 +230,8 @@ func TestSettleLive(t *testing.T) {
 		mock := &mockROS{}
 		mgr := ipv4Manager(mock)
 		mgr.beginPass()
-		mgr.liveUnban(liveDecision(addr, "settle-d")) // unknown: skipped, not counted
-		mgr.cacheAddress(addr, "*9")                  // the pass added it
+		mgr.liveUnban(liveDecision(addr, "settle-d"))  // unknown: skipped, not counted
+		mgr.cacheAddressUntil(addr, "*9", time.Time{}) // the pass added it
 		before := decisionsCount(t, "unban", "ipv4", "settle-d")
 
 		mgr.settleLive()
@@ -250,7 +250,7 @@ func TestSettleLive(t *testing.T) {
 		mgr.addressCache[addr] = "*1"
 		mgr.beginPass()
 		mgr.liveUnban(liveDecision(addr, "settle-e"))
-		mgr.cacheAddress(addr, "*2") // the refresh cached it again
+		mgr.cacheAddressUntil(addr, "*2", time.Time{}) // the refresh cached it again
 		before := decisionsCount(t, "unban", "ipv4", "settle-e")
 
 		mgr.settleLive()
@@ -282,7 +282,7 @@ func TestSettleLive(t *testing.T) {
 		mgr.beginPass()
 		mgr.liveBan(liveDecision(addr, "settle-g"))
 		mgr.liveUnban(liveDecision(addr, "settle-g"))
-		mgr.cacheAddress(addr, "*1") // the pass added it after the unban
+		mgr.cacheAddressUntil(addr, "*1", time.Time{}) // the pass added it after the unban
 
 		mgr.settleLive()
 

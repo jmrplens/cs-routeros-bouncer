@@ -1002,6 +1002,20 @@ func TestUpdateAddressTimeout_Success(t *testing.T) {
 	}
 }
 
+// TestUpdateAddressTimeout_NoSuchItem verifies an update of an entry that is
+// gone (it expired, or was removed by hand) reports ErrNotFound, as a remove
+// does: the manager forgets the address, so a live ban adds it again.
+func TestUpdateAddressTimeout_NoSuchItem(t *testing.T) {
+	mc := newMockConn()
+	c := newTestClient(mc)
+	mc.pushError(newDeviceError("no such item"))
+
+	err := c.UpdateAddressTimeout("ip", "*G7", "2h")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Firewall operations
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2786,5 +2800,28 @@ func TestRun_FailedRetryDropsConnection(t *testing.T) {
 	}
 	if dials != 2 {
 		t.Fatalf("expected a dial for the retry and one for the next command, got %d", dials)
+	}
+}
+
+// TestListAddresses_ReadsTimeout verifies the listing asks for and returns
+// each entry's remaining timeout: reconciliation extends an entry whose
+// timeout is shorter than its longest active decision.
+func TestListAddresses_ReadsTimeout(t *testing.T) {
+	mc := newMockConn()
+	c := newTestClient(mc)
+	mc.pushReply(reReply(
+		map[string]string{".id": "*1", "address": "1.1.1.1", "timeout": "23h59m10s", "comment": "crowdsec|ban"},
+		map[string]string{".id": "*2", "address": "2.2.2.2", "comment": "crowdsec|ban"},
+	))
+
+	entries, err := c.ListAddresses(context.Background(), "ip", "blocked", "crowdsec|")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !slices.Contains(mc.lastArgs(), "=.proplist=.id,address,timeout,comment") {
+		t.Fatalf("listing does not ask for the timeout: %v", mc.lastArgs())
+	}
+	if len(entries) != 2 || entries[0].Timeout != "23h59m10s" || entries[1].Timeout != "" {
+		t.Fatalf("unexpected entries: %+v", entries)
 	}
 }
