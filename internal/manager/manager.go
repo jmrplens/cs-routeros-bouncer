@@ -2177,15 +2177,27 @@ func decisionTimeout(decision *crowdsec.Decision) string {
 	return rosClient.DurationToMikroTik(decision.Duration)
 }
 
-// staleAddressEntries returns RouterOS entries that no active decision still requires.
+// staleAddressEntries returns RouterOS entries that no active decision still
+// requires, but those about to run out (runningOut): RouterOS drops them
+// itself within a second or two, and their decision's expiry, which the
+// stream sends next, settles them without a call (ranOut).
 func staleAddressEntries(shouldExist map[string]*crowdsec.Decision, currentMap map[string]rosClient.AddressEntry) []rosClient.AddressEntry {
 	var toRemove []rosClient.AddressEntry
 	for addr, entry := range currentMap {
-		if _, ok := shouldExist[addr]; !ok {
+		if _, ok := shouldExist[addr]; !ok && !runningOut(entry.Timeout) {
 			toRemove = append(toRemove, entry)
 		}
 	}
 	return toRemove
+}
+
+// runningOut reports whether an entry listed with the RouterOS timeout has
+// less than ranOutSlack left. On a production RB5009 both entries the passes
+// removed in 16 minutes were listed with "0s": the decision had just expired,
+// the pass read the snapshot before the stream's pull, and the entry had not
+// yet run out on the router.
+func runningOut(timeout string) bool {
+	return timeout != "" && rosClient.ParseMikroTikUptime(timeout) < ranOutSlack.Seconds()
 }
 
 // refreshAddressCache replaces the cache contents for one protocol after

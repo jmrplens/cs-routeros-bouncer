@@ -560,3 +560,47 @@ func TestBan_EndCountsFromReply(t *testing.T) {
 		t.Fatal("the cache took the entry as run out while the router still held it")
 	}
 }
+
+// TestReconcile_LeavesEntriesAboutToRunOut verifies that a pass does not
+// remove a stale entry with less than ranOutSlack left, as RouterOS drops it
+// itself, and that its decision's expiry then settles it without a call. A
+// stale entry with more time left, or none, is removed.
+func TestReconcile_LeavesEntriesAboutToRunOut(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "0s", Comment: "crowdsec-bouncer|a"},
+		{ID: "*2", Address: "10.0.0.2", Timeout: "1s", Comment: "crowdsec-bouncer|b"},
+		{ID: "*3", Address: "10.0.0.3", Timeout: "2s", Comment: "crowdsec-bouncer|c"},
+		{ID: "*4", Address: "10.0.0.4", Timeout: "", Comment: "crowdsec-bouncer|d"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+
+	if err := mgr.reconcileAddresses(context.Background(), nil); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	removed := map[string]bool{}
+	for _, c := range mock.removeAddressCalls {
+		removed[c.ID] = true
+	}
+	want := map[string]bool{"*3": true, "*4": true}
+	if len(removed) != len(want) || !removed["*3"] || !removed["*4"] {
+		t.Fatalf("expected *3 and *4 removed, got %+v", mock.removeAddressCalls)
+	}
+
+	now = now.Add(15 * time.Second) // the stream's expiry, a pull later
+	calls := len(mock.removeAddressCalls)
+	mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1"}, true)
+	if len(mock.removeAddressCalls) != calls || len(mock.findAddressCalls) != 0 {
+		t.Fatal("expected the expiry of an entry left to run out to make no call")
+	}
+}
+
+// TestRunningOut covers the timeouts a listing prints.
+func TestRunningOut(t *testing.T) {
+	for timeout, want := range map[string]bool{"": false, "0s": true, "1s": true, "940ms": true, "2s": false, "1m": false} {
+		if got := runningOut(timeout); got != want {
+			t.Errorf("runningOut(%q) = %v, want %v", timeout, got, want)
+		}
+	}
+}
