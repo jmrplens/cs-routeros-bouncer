@@ -901,18 +901,8 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	listName := m.getAddressListName(d.Proto)
 	addr := rosClient.NormalizeAddress(d.Value, d.Proto)
 
-	m.cacheMu.RLock()
-	_, inCache := m.addressCache[addr]
-	end, endKnown := m.addressEnds[addr]
-	m.cacheMu.RUnlock()
 	now := m.now()
-	if inCache && endKnown && !end.IsZero() && !end.After(now) {
-		// The entry has run out, or does within the second: it is not there
-		// to hold this ban. AddAddress adds it, or refreshes it if RouterOS
-		// still lists it.
-		m.forgetAddress(addr)
-		inCache = false
-	}
+	inCache, end, endKnown := m.cachedEntry(addr, now)
 	if inCache {
 		// The cache is intentionally authoritative between reconciliation passes
 		// to avoid repeating RouterOS writes for duplicate live decisions. If an
@@ -983,6 +973,22 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 		Str("scenario", d.Scenario).
 		Msg("banned address")
 	return banAdded
+}
+
+// cachedEntry reports whether the cache holds addr's entry for a ban at now,
+// and when the entry ends, if known. An entry that has run out by now, or does
+// within the second, is not there to hold the ban: cachedEntry forgets it, and
+// AddAddress adds it again, or refreshes it if RouterOS still lists it.
+func (m *Manager) cachedEntry(addr string, now time.Time) (inCache bool, end time.Time, endKnown bool) {
+	m.cacheMu.RLock()
+	_, inCache = m.addressCache[addr]
+	end, endKnown = m.addressEnds[addr]
+	m.cacheMu.RUnlock()
+	if inCache && endKnown && !end.IsZero() && !end.After(now) {
+		m.forgetAddress(addr)
+		return false, time.Time{}, false
+	}
+	return inCache, end, endKnown
 }
 
 // extendLive gives the entry of a cached address the longer timeout of a live
