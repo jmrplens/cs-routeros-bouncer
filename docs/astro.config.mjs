@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { getLatestRelease, gitAvailable } from "./src/lib/latest-release.mjs";
 import { releasePlatforms } from "./src/data/repo-stats.mjs";
+import { metaCsp } from "./src/lib/meta-csp.mjs";
 
 const docsRoot = fileURLToPath(new URL(".", import.meta.url));
 const siteBase = "/cs-routeros-bouncer";
@@ -590,14 +591,10 @@ export default defineConfig({
 					},
 				},
 				{
-					// This is a baseline policy, not strong XSS mitigation: it still
-					// allows 'unsafe-inline' for script-src/style-src because this page
-					// ships literal inline <script type="application/ld+json"> blocks
-					// (with per-page dynamic content, so build-time hashes won't match)
-					// and Starlight's scoped inline styles; a static GitHub Pages site
-					// can't mint per-request nonces either. Its value is narrowing
-					// default-src/connect-src/base-uri/form-action to 'self', not
-					// blocking inline script execution.
+					// The build replaces this script-src: src/lib/meta-csp.mjs allows
+					// each page's own inline scripts by hash, and no 'unsafe-inline' or
+					// 'unsafe-eval' is served. Written out here, they keep `astro dev`
+					// working.
 					tag: "meta",
 					attrs: {
 						"http-equiv": "Content-Security-Policy",
@@ -1013,5 +1010,7 @@ export default defineConfig({
 				},
 			],
 		}),
+		// Last: it hashes the inline scripts the others wrote.
+		metaCsp(),
 	],
 });
