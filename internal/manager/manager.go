@@ -72,6 +72,10 @@ type Manager struct {
 	// (see extendedTimeout). Same keys as addressCache, protected by cacheMu;
 	// nil until the first end is known.
 	addressEnds map[string]time.Time
+	// extendMu serializes extensions of an entry's timeout, by a pass
+	// (extendShortEntry) or a live ban (extendLive), from the check of the
+	// cache to its update, so a shorter one never overwrites a longer one.
+	extendMu sync.Mutex
 	// uncertain holds addresses whose add failed without the router refusing
 	// it: the add may still have reached the router. They are not cached, so a
 	// live ban adds them, and an unban looks them up instead of skipping them.
@@ -883,7 +887,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	addr := rosClient.NormalizeAddress(d.Value, d.Proto)
 
 	m.cacheMu.RLock()
-	cachedID, inCache := m.addressCache[addr]
+	_, inCache := m.addressCache[addr]
 	end, endKnown := m.addressEnds[addr]
 	m.cacheMu.RUnlock()
 	now := m.now()
@@ -902,11 +906,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 				Msg("address already in cache, skipping duplicate ban")
 			return banCached
 		}
-		if outcome, done := m.extendLive(d, addr, cachedID, listName, now, target, count); done {
-			return outcome
-		}
-		// The entry's id is unknown, or the entry is gone: AddAddress adds it,
-		// or finds it and refreshes its timeout.
+		return m.extendLive(d, addr, listName, now, target, count)
 	}
 
 	timeout := ""
@@ -962,26 +962,58 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 }
 
 // extendLive gives the entry of a cached address the longer timeout of a live
-// ban, by its cached id. done is false when the id is unknown or the entry is
-// gone, so ban adds the address instead.
-func (m *Manager) extendLive(d *crowdsec.Decision, addr, id, listName string, now time.Time, target time.Duration, count bool) (outcome banOutcome, done bool) {
-	if id == "" {
-		return banCached, false
+// ban: by its cached id, or through AddAddress, which adds the address or
+// refreshes the entry the router holds, when the id is unknown or the entry
+// is gone. It holds extendMu, so a pass's extension cannot cut it.
+func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now time.Time, target time.Duration, count bool) banOutcome {
+	m.extendMu.Lock()
+	defer m.extendMu.Unlock()
+	// A pass may have extended the entry, or replaced it, since ban read the
+	// cache.
+	m.cacheMu.RLock()
+	id, cached := m.addressCache[addr]
+	end, endKnown := m.addressEnds[addr]
+	m.cacheMu.RUnlock()
+	if cached && endKnown {
+		var extend bool
+		if target, extend = extendedTimeout(now, end, decisionEnd(now, d)); !extend {
+			return banCached
+		}
 	}
+
 	start := time.Now()
 	timeout := rosClient.DurationToMikroTik(target)
-	err := m.ros.UpdateAddressTimeout(d.Proto, id, timeout)
-	if errors.Is(err, rosClient.ErrNotFound) {
-		m.forgetAddress(addr)
-		return banCached, false
+	err := rosClient.ErrNotFound
+	if cached && id != "" {
+		err = m.ros.UpdateAddressTimeout(d.Proto, id, timeout)
 	}
-	if err != nil {
+	if errors.Is(err, rosClient.ErrNotFound) {
+		// No id to set, or the entry is gone: AddAddress adds the address,
+		// or finds the entry the router holds and refreshes its timeout.
+		id, err = m.ros.AddAddress(d.Proto, listName, d.Value, timeout, buildAddressComment(m.commentPrefix(), d))
+		switch {
+		case errors.Is(err, rosClient.ErrForeignEntry):
+			m.forgetAddress(addr)
+			m.logger.Info().Str("address", d.Value).Str("list", listName).Msg("address already held by a foreign entry, left alone")
+			return banLeftAlone
+		case errors.Is(err, rosClient.ErrAddRefused):
+			m.logger.Error().Err(err).Str("address", d.Value).Str("list", listName).Msg("error adding address to MikroTik")
+			metrics.RecordError("add")
+			return banLeftAlone
+		case err != nil:
+			m.logger.Error().Err(err).Str("address", d.Value).Str("list", listName).Msg("error adding address to MikroTik")
+			metrics.RecordError("add")
+			m.markUncertain(d.Proto, []rosClient.BulkEntry{{Address: d.Value}})
+			return banFailed
+		}
+	} else if err != nil {
 		m.logger.Error().Err(err).Str("address", d.Value).Str("list", listName).Msg("error extending address timeout")
 		metrics.RecordError("update")
-		return banFailed, true
+		return banFailed
 	}
 	m.cacheAddressUntil(addr, id, now.Add(target))
 	if count {
+		// The address was already counted active: only the decision counts.
 		metrics.RecordDecision("ban", metricsProtoName(d.Proto), d.Origin)
 	}
 	metrics.ObserveOperationDuration("update", time.Since(start))
@@ -992,7 +1024,7 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, id, listName string, no
 		Str("origin", d.Origin).
 		Str("scenario", d.Scenario).
 		Msg("extended address timeout")
-	return banAdded, true
+	return banAdded
 }
 
 // extendSlack is how much longer than its entry a decision has to last for
@@ -1008,12 +1040,13 @@ const (
 // extendedTimeout returns the timeout that makes an entry ending at end last
 // until want, and whether the entry needs it. A zero end or want means no
 // timeout: an entry without one never needs extending, and a decision without
-// one does not extend an entry, as an entry's timeout cannot be removed.
+// one extends an entry to the longest timeout RouterOS keeps, which is then
+// refreshed like any capped entry, as an entry's timeout is not removed.
 func extendedTimeout(now, end, want time.Time) (time.Duration, bool) {
-	if end.IsZero() || want.IsZero() {
+	if end.IsZero() {
 		return 0, false
 	}
-	target := min(want.Sub(now), rosClient.MaxTimeout)
+	target := targetTimeout(now, want)
 	slack := extendSlack
 	if target == rosClient.MaxTimeout {
 		slack = cappedExtendSlack
@@ -1022,6 +1055,15 @@ func extendedTimeout(now, end, want time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	return target, true
+}
+
+// targetTimeout is the timeout that makes an entry written at now last until
+// want, at most MaxTimeout; a zero want (no end) gets MaxTimeout.
+func targetTimeout(now, want time.Time) time.Duration {
+	if want.IsZero() {
+		return rosClient.MaxTimeout
+	}
+	return min(want.Sub(now), rosClient.MaxTimeout)
 }
 
 // decisionEnd is when the entry of a decision added at now ends: the zero time
@@ -1902,26 +1944,37 @@ func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []
 		if err != nil {
 			break
 		}
-		now := m.now()
-		target := min(s.want.Sub(now), rosClient.MaxTimeout)
-		if target <= 0 || !m.stillShort(s.entry.Address, s.entry.ID, now.Add(target)) {
-			release()
-			continue
-		}
-		updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, rosClient.DurationToMikroTik(target))
-		release()
-		switch {
-		case updateErr == nil:
+		if m.extendShortEntry(proto, s) {
 			extended++
-			m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
-		case errors.Is(updateErr, rosClient.ErrNotFound):
-			m.forgetEntry(s.entry.Address, s.entry.ID)
-		default:
-			m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
-			metrics.RecordError("update")
 		}
+		release()
 	}
 	return extended
+}
+
+// extendShortEntry extends one short entry, and reports whether it did. It
+// holds extendMu from its check of the cache to its update of it, so a live
+// ban's extension (extendLive) is never cut by a shorter one from the pass.
+func (m *Manager) extendShortEntry(proto string, s shortEntry) bool {
+	m.extendMu.Lock()
+	defer m.extendMu.Unlock()
+	now := m.now()
+	target := targetTimeout(now, s.want)
+	if target <= 0 || !m.stillShort(s.entry.Address, s.entry.ID, now.Add(target)) {
+		return false
+	}
+	updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, rosClient.DurationToMikroTik(target))
+	switch {
+	case updateErr == nil:
+		m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
+		return true
+	case errors.Is(updateErr, rosClient.ErrNotFound):
+		m.forgetEntry(s.entry.Address, s.entry.ID)
+	default:
+		m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
+		metrics.RecordError("update")
+	}
+	return false
 }
 
 // stillShort reports whether the pass should still extend addr's entry id to

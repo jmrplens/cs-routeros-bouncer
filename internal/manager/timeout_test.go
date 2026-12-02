@@ -307,3 +307,46 @@ func TestLeaveToLive_KeepsLongerSnapshotDecision(t *testing.T) {
 		t.Fatalf("expected the week-long decision kept, got %+v", got)
 	}
 }
+
+// TestReconcile_PermanentDecisionExtendsTimedEntry verifies that an address
+// whose longest decision has no duration keeps its timed entry: the pass
+// gives it the longest timeout RouterOS keeps, instead of letting it run out.
+func TestReconcile_PermanentDecisionExtendsTimedEntry(t *testing.T) {
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "1d", Comment: "crowdsec-bouncer|a"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	decisions := []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour},
+		{Proto: "ip", Value: "10.0.0.1", Duration: 0},
+	}
+
+	if err := mgr.reconcileAddresses(context.Background(), decisions); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(mock.updateTimeoutCalls) != 1 {
+		t.Fatalf("expected one timeout update, got %+v", mock.updateTimeoutCalls)
+	}
+	timeoutWithin(t, mock.updateTimeoutCalls[0].Timeout, ros.MaxTimeout-time.Second, ros.MaxTimeout)
+}
+
+// TestHandleBan_CachedPermanentDecisionExtends verifies that a live ban with
+// no duration extends a cached timed entry to the longest timeout RouterOS
+// keeps, and that the same decision again writes nothing.
+func TestHandleBan_CachedPermanentDecisionExtends(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(time.Hour))
+
+	mgr.handleBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 0})
+	mgr.handleBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 0})
+
+	if len(mock.updateTimeoutCalls) != 1 {
+		t.Fatalf("expected one timeout update, got %+v", mock.updateTimeoutCalls)
+	}
+	if got := mock.updateTimeoutCalls[0]; got.ID != "*5" || got.Timeout != ros.DurationToMikroTik(ros.MaxTimeout) {
+		t.Fatalf("expected *5 set to the cap, got %+v", got)
+	}
+}
