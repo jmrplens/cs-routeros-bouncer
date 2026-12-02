@@ -870,11 +870,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 
 	start := time.Now()
 
-	// Check if the protocol is enabled
-	if d.Proto == "ip" && !m.cfg.Firewall.IPv4.Enabled {
-		return banIgnored
-	}
-	if d.Proto == "ipv6" && !m.cfg.Firewall.IPv6.Enabled {
+	if m.protoDisabled(d.Proto) {
 		return banIgnored
 	}
 
@@ -1126,11 +1122,7 @@ func (m *Manager) unban(d *crowdsec.Decision, count bool) (finished bool) {
 
 	start := time.Now()
 
-	// Check if the protocol is enabled
-	if d.Proto == "ip" && !m.cfg.Firewall.IPv4.Enabled {
-		return false
-	}
-	if d.Proto == "ipv6" && !m.cfg.Firewall.IPv6.Enabled {
+	if m.protoDisabled(d.Proto) {
 		return false
 	}
 
@@ -2435,6 +2427,19 @@ func (m *Manager) enabledProtos() []string {
 		protos = append(protos, "ipv6")
 	}
 	return protos
+}
+
+// protoDisabled reports whether the bouncer leaves decisions of proto alone:
+// its firewall family is turned off. Any other proto is not disabled.
+func (m *Manager) protoDisabled(proto string) bool {
+	switch proto {
+	case "ip":
+		return !m.cfg.Firewall.IPv4.Enabled
+	case "ipv6":
+		return !m.cfg.Firewall.IPv6.Enabled
+	default:
+		return false
+	}
 }
 
 // getAddressListName returns the address list name for the given protocol.
