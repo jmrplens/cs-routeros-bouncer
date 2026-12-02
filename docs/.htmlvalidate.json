@@ -12,7 +12,6 @@
     "no-redundant-role": "off",
     "no-trailing-whitespace": "off",
     "prefer-native-element": "off",
-    "presentation-role-style": "off",
     "text-content": "off",
     "unique-landmark": "off",
     "valid-id": "off",

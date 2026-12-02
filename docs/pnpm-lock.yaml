@@ -184,6 +184,9 @@ settings:
 overrides:
   katex: ^0.18.2
 
+patchedDependencies:
+  '@astrojs/starlight': ae9a47bf97d07315da9a4804d4417c562fa1acaf134c88e5c766b2c572c7660e
+
 importers:
 
   .:
@@ -196,7 +199,7 @@ importers:
         version: 3.7.7
       '@astrojs/starlight':
         specifier: ^0.43.2
-        version: 0.43.2(@astrojs/markdown-remark@7.3.10)(astro@7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1))(typescript@6.0.3)
+        version: 0.43.2(patch_hash=ae9a47bf97d07315da9a4804d4417c562fa1acaf134c88e5c766b2c572c7660e)(@astrojs/markdown-remark@7.3.10)(astro@7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1))(typescript@6.0.3)
       astro:
         specifier: ^7.4.14
         version: 7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1)
@@ -3642,7 +3645,7 @@ snapshots:
       sitemap: 10.0.0
       zod: 4.6.7
 
-  '@astrojs/starlight@0.43.2(@astrojs/markdown-remark@7.3.10)(astro@7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1))(typescript@6.0.3)':
+  '@astrojs/starlight@0.43.2(patch_hash=ae9a47bf97d07315da9a4804d4417c562fa1acaf134c88e5c766b2c572c7660e)(@astrojs/markdown-remark@7.3.10)(astro@7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1))(typescript@6.0.3)':
     dependencies:
       '@astrojs/markdown-satteri': 0.4.10
       '@astrojs/mdx': 8.1.6(@astrojs/markdown-remark@7.3.10)(@astrojs/markdown-satteri@0.4.10)(astro@7.4.14(@astrojs/markdown-remark@7.3.10)(@types/node@26.6.11)(yaml@2.9.1))
