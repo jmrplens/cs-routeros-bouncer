@@ -234,3 +234,76 @@ func TestReconcileThenLiveBan_ListingSeedsEnds(t *testing.T) {
 		t.Fatalf("expected *1 extended by the live ban, got %+v", mock.updateTimeoutCalls)
 	}
 }
+
+// TestReconcile_DoesNotShortenLiveExtension verifies that a pass does not
+// write its (shorter) extension over the one a live ban made after the pass
+// read the list: the entry would then run out while the live decision lasts.
+func TestReconcile_DoesNotShortenLiveExtension(t *testing.T) {
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "1h", Comment: "crowdsec-bouncer|a"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	month := 30 * 24 * time.Hour
+	var once bool
+	mgr.pacer = &fakePacer{entryFunc: func(context.Context) error {
+		if !once {
+			once = true
+			mgr.liveBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: month})
+		}
+		return nil
+	}}
+	mgr.beginPass()
+
+	week := []*crowdsec.Decision{{Proto: "ip", Value: "10.0.0.1", Duration: 7 * 24 * time.Hour}}
+	if err := mgr.reconcileAddresses(context.Background(), week); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	if len(mock.updateTimeoutCalls) != 1 {
+		t.Fatalf("expected only the live extension, got %+v", mock.updateTimeoutCalls)
+	}
+	timeoutWithin(t, mock.updateTimeoutCalls[0].Timeout, month-5*time.Second, month)
+}
+
+// TestReconcile_ExtendGoneForgetsOnlyThatEntry verifies that an extension
+// that finds its entry gone forgets the address only while the cache still
+// names that entry: the live path may have added it again under a new id.
+func TestReconcile_ExtendGoneForgetsOnlyThatEntry(t *testing.T) {
+	mock := &mockROS{
+		listAddresses: []ros.AddressEntry{
+			{ID: "*1", Address: "10.0.0.1", Timeout: "1h", Comment: "crowdsec-bouncer|a"},
+		},
+		updateTimeoutErr: ros.ErrNotFound,
+	}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	var once bool
+	mgr.pacer = &fakePacer{entryFunc: func(context.Context) error {
+		if !once {
+			once = true
+			// Unbanned and banned again during the pass: a new entry.
+			mgr.cacheAddressUntil("10.0.0.1", "*2", time.Time{})
+		}
+		return nil
+	}}
+
+	week := []*crowdsec.Decision{{Proto: "ip", Value: "10.0.0.1", Duration: 7 * 24 * time.Hour}}
+	if err := mgr.reconcileAddresses(context.Background(), week); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if id, known := mgr.knownAddress("10.0.0.1"); !known || id != "*2" {
+		t.Fatalf("expected the new entry *2 still cached, got %q (known %v)", id, known)
+	}
+}
+
+// TestLeaveToLive_KeepsLongerSnapshotDecision verifies that a live ban during
+// a pass does not replace a longer decision of the snapshot for the same
+// address: the entry is still owed the longest one.
+func TestLeaveToLive_KeepsLongerSnapshotDecision(t *testing.T) {
+	week := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 7 * 24 * time.Hour}
+	day := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour}
+	diff := buildReconcileDiff("ip", []*crowdsec.Decision{week}, nil, nil, "crowdsec-bouncer")
+	diff.leaveToLive("ip", map[string]liveDuringPass{"10.0.0.1": {d: day, ban: true}}, nil, "crowdsec-bouncer")
+	if got := diff.shouldExist["10.0.0.1"]; got != week {
+		t.Fatalf("expected the week-long decision kept, got %+v", got)
+	}
+}

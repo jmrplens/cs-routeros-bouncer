@@ -335,6 +335,9 @@ func (c *Client) Set(path, id string, attrs map[string]string) error {
 
 	_, err := c.Run(args...)
 	if err != nil {
+		if isNoSuchItemError(err) {
+			return fmt.Errorf("set %s %s: %w", path, id, errors.Join(ErrNotFound, err))
+		}
 		return fmt.Errorf("set %s %s: %w", path, id, err)
 	}
 
@@ -509,35 +512,39 @@ func systemResources(printFn func(path string, query, proplist []string) ([]map[
 	return sr, nil
 }
 
-// ParseMikroTikUptime parses a RouterOS uptime string (e.g. "1w2d3h4m5s") to seconds.
+// ParseMikroTikUptime parses a RouterOS duration such as an uptime
+// ("1w2d3h4m5s") or an address-list timeout, which can end in milliseconds
+// ("59m59s960ms", "940ms"), to seconds.
 func ParseMikroTikUptime(uptime string) float64 {
-	if uptime == "" {
-		return 0
-	}
 	var total float64
 	var num string
-	for _, ch := range uptime {
-		switch {
-		case ch >= '0' && ch <= '9':
+	for i := 0; i < len(uptime); i++ {
+		ch := uptime[i]
+		if ch >= '0' && ch <= '9' {
 			num += string(ch)
-		default:
-			if num == "" {
+			continue
+		}
+		if num == "" {
+			continue
+		}
+		val, _ := strconv.ParseFloat(num, 64)
+		num = ""
+		switch ch {
+		case 'w':
+			total += val * 7 * 24 * 3600
+		case 'd':
+			total += val * 24 * 3600
+		case 'h':
+			total += val * 3600
+		case 'm':
+			if i+1 < len(uptime) && uptime[i+1] == 's' {
+				total += val / 1000
+				i++
 				continue
 			}
-			val, _ := strconv.ParseFloat(num, 64)
-			num = ""
-			switch ch {
-			case 'w':
-				total += val * 7 * 24 * 3600
-			case 'd':
-				total += val * 24 * 3600
-			case 'h':
-				total += val * 3600
-			case 'm':
-				total += val * 60
-			case 's':
-				total += val
-			}
+			total += val * 60
+		case 's':
+			total += val
 		}
 	}
 	return total

@@ -796,6 +796,9 @@ func TestParseMikroTikUptime(t *testing.T) {
 		{"", 0},
 		{"0s", 0},
 		{"1w0d0h0m1s", 604801},
+		{"940ms", 0.94},
+		{"59m59s960ms", 3599.96},
+		{"1d2m", 86520},
 	}
 	for _, tt := range tests {
 		got := ParseMikroTikUptime(tt.input)

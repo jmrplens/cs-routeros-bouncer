@@ -1830,7 +1830,10 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	metricsProto := metricsProtoName(proto)
 	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd)
 	removed := m.removeStaleAddresses(ctx, proto, metricsProto, diff.toRemove)
-	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, start, listedAt))
+	// The decisions' durations count from the snapshot, fetched just before
+	// start; listedAt's clock (m.now) is the one the cache's ends use.
+	snapshotAt := listedAt.Add(-time.Since(start))
+	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, snapshotAt, listedAt))
 	m.recordReconciliationMetrics(metricsProto, len(diff.shouldExist), added, removed)
 
 	event := m.logger.Info().
@@ -1901,7 +1904,7 @@ func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []
 		}
 		now := m.now()
 		target := min(s.want.Sub(now), rosClient.MaxTimeout)
-		if target <= 0 {
+		if target <= 0 || !m.stillShort(s.entry.Address, s.entry.ID, now.Add(target)) {
 			release()
 			continue
 		}
@@ -1912,13 +1915,39 @@ func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []
 			extended++
 			m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
 		case errors.Is(updateErr, rosClient.ErrNotFound):
-			m.forgetAddress(s.entry.Address)
+			m.forgetEntry(s.entry.Address, s.entry.ID)
 		default:
 			m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
 			metrics.RecordError("update")
 		}
 	}
 	return extended
+}
+
+// stillShort reports whether the pass should still extend addr's entry id to
+// end: the live path may have acted on the address since the pass read the
+// list, giving it another entry, or a longer timeout the pass must not cut.
+func (m *Manager) stillShort(addr, id string, end time.Time) bool {
+	m.cacheMu.RLock()
+	defer m.cacheMu.RUnlock()
+	if cached, ok := m.addressCache[addr]; !ok || cached != id {
+		return false
+	}
+	known, ok := m.addressEnds[addr]
+	return !ok || (!known.IsZero() && end.Sub(known) > extendSlack)
+}
+
+// forgetEntry forgets addr if the cache still names entry id: the live path
+// may have added the address again under another id.
+func (m *Manager) forgetEntry(addr, id string) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if cached, ok := m.addressCache[addr]; !ok || cached != id {
+		return
+	}
+	delete(m.addressCache, addr)
+	delete(m.addressEnds, addr)
+	delete(m.uncertain, addr)
 }
 
 // noteExtended records the new end of an entry a pass extended, unless the

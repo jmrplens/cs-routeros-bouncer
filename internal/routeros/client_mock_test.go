@@ -1002,6 +1002,20 @@ func TestUpdateAddressTimeout_Success(t *testing.T) {
 	}
 }
 
+// TestUpdateAddressTimeout_NoSuchItem verifies an update of an entry that is
+// gone (it expired, or was removed by hand) reports ErrNotFound, as a remove
+// does: the manager forgets the address, so a live ban adds it again.
+func TestUpdateAddressTimeout_NoSuchItem(t *testing.T) {
+	mc := newMockConn()
+	c := newTestClient(mc)
+	mc.pushError(newDeviceError("no such item"))
+
+	err := c.UpdateAddressTimeout("ip", "*G7", "2h")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Firewall operations
 // ─────────────────────────────────────────────────────────────────────────────
