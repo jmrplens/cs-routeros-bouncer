@@ -15,3 +15,12 @@ allowBuilds:
 # Drop it once its parents move.
 overrides:
   katex: ^0.18.2
+
+# Starlight's <Tabs> marks each tab's <li> role="presentation"; ARIA 1.2 makes
+# "none" the preferred name of the same role, and html-validate 11.24's
+# presentation-role-style rule asks for it. The patch renames it there; neither
+# the component's script nor its styles select on that role. Unversioned, so
+# it follows Starlight updates, and `pnpm install` fails loudly once the line
+# changes upstream: drop the patch then if Starlight has made the same change.
+patchedDependencies:
+  "@astrojs/starlight": patches/@astrojs__starlight.patch

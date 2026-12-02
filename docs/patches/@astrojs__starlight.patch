@@ -1,0 +1,13 @@
+diff --git a/dist/user-components/Tabs.astro b/dist/user-components/Tabs.astro
+index f92a123de031b7ef8f38546e79858c1c222892d5..1b5f7121137e877acbbf3506b596e30c814639c2 100644
+--- a/dist/user-components/Tabs.astro
++++ b/dist/user-components/Tabs.astro
+@@ -88,7 +88,7 @@ const { html, panels } = processPanels(panelHtml, tabInstanceCount);
+ <starlight-tabs data-sync-key={syncKey}>
+ 	{panels && <div class="tablist-wrapper not-content">
+ 		<ul role="tablist">
+-			{panels.map(({ icon, label, panelId, tabId }, idx) => <li role="presentation" class="tab">
++			{panels.map(({ icon, label, panelId, tabId }, idx) => <li role="none" class="tab">
+ 				<a
+ 					role="tab"
+ 					href={'#' + panelId}
