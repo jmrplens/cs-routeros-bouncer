@@ -2,7 +2,7 @@
   "name": "docs",
   "type": "module",
   "version": "0.0.1",
-  "packageManager": "pnpm@12.15.0+sha512.b3951d6d6ff4a9f13dc7cf56cd28d2b8eb37dbcc9c68e52e1e1191873ea9f82a017287ab50baadc5ccc494f036c67c0e47eb13608c2fa36f47711b61ea128e61",
+  "packageManager": "pnpm@12.25.1+sha512.a6c677d7034d3d79af136f33db33cd6d4133d73fa565a06bd64a8f096d2537dd87a08d68e18ff377771ff51c18e2ec31be03b44670eb19e241890eae3aed016a",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -29,29 +29,29 @@
     "charts:check": "node scripts/render-perf-charts.mjs --check"
   },
   "dependencies": {
-    "@astrojs/markdown-remark": "^7.3.4",
-    "@astrojs/sitemap": "^3.7.4",
-    "@astrojs/starlight": "^0.42.6",
-    "astro": "^7.4.2",
+    "@astrojs/markdown-remark": "^7.3.10",
+    "@astrojs/sitemap": "^3.7.7",
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14",
     "rehype-mermaid": "^3.0.0",
-    "sharp": "^0.35.5"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.13.0",
-    "eslint-plugin-astro": "^3.2.1",
-    "globals": "^17.13.0",
-    "html-validate": "^11.17.0",
-    "markdownlint-cli2": "0.24.0",
+    "eslint": "^10.16.0",
+    "eslint-plugin-astro": "^3.2.3",
+    "globals": "^17.15.0",
+    "html-validate": "^11.24.0",
+    "markdownlint-cli2": "0.24.2",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-mdx": "3.0.0",
     "micromark-extension-mdxjs": "3.0.0",
-    "playwright": "^1.64.1",
-    "prettier": "^3.9.10",
-    "prettier-plugin-astro": "^1.1.1",
+    "playwright": "^1.65.2",
+    "prettier": "^3.10.1",
+    "prettier-plugin-astro": "^1.1.2",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.72.0",
+    "typescript-eslint": "^8.74.0",
     "yaml": "2.9.1"
   }
 }

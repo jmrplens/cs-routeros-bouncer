@@ -398,6 +398,10 @@ function mermaidTheme(scheme) {
 export default defineConfig({
 	site: "https://docs.jmrp.io/cs-routeros-bouncer",
 	base: "/cs-routeros-bouncer",
+	// Starlight 0.43 stopped forcing the `where` strategy and follows Astro's
+	// default, `attribute`, whose selectors weigh more than `:where()`. Kept as
+	// before: the site's own styles were written against `:where()` scoping.
+	scopedStyleStrategy: "where",
 	markdown: {
 		rehypePlugins: [
 			[

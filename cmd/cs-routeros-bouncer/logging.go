@@ -62,6 +62,7 @@ func configureLogOutput(logging config.LoggingConfig) (logOutput, error) {
 	// Append rather than truncate so a restart never discards the ban history
 	// an operator may still need. The path comes from the operator's own
 	// configuration file, not from untrusted input.
+	// #nosec G302 -- group-readable on purpose: see logFileMode.
 	file, err := os.OpenFile(logging.File, os.O_WRONLY|os.O_CREATE|os.O_APPEND, logFileMode)
 	if err != nil {
 		return logOutput{}, fmt.Errorf("cannot open logging.file %q for appending: %w", logging.File, err)
