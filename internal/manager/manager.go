@@ -953,7 +953,9 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	}
 
 	// Update address cache, keeping the id AddAddress just returned.
-	m.cacheAddressUntil(addr, entryID, decisionEnd(now, d))
+	// The end counts from the reply: the router set the timeout before it,
+	// so the cached end is never earlier than the router's (ranOut).
+	m.cacheAddressUntil(addr, entryID, decisionEnd(m.now(), d))
 
 	if count {
 		metrics.RecordDecision("ban", metricsProto, d.Origin)
@@ -1022,11 +1024,14 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now ti
 			return banFailed
 		}
 	} else if err != nil {
+		// The set may have reached the router: its end is unknown now, so an
+		// unban removes the entry rather than take it as run out.
+		m.forgetEnd(addr)
 		m.logger.Error().Err(err).Str("address", d.Value).Str("list", listName).Msg("error extending address timeout")
 		metrics.RecordError("update")
 		return banFailed
 	}
-	m.cacheAddressUntil(addr, id, now.Add(target))
+	m.cacheAddressUntil(addr, id, m.now().Add(target)) // from the reply, as in ban
 	if count {
 		// The address was already counted active: only the decision counts.
 		metrics.RecordDecision("ban", metricsProtoName(d.Proto), d.Origin)
@@ -1895,7 +1900,7 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	m.refreshAddressCache(proto, diff.currentMap, live, listedAt)
 	metricsProto := metricsProtoName(proto)
 	ahead := aheadOfStream(proto, decisions, diff.toAdd, m.streamedID.Load())
-	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd, diff.shouldExist, ahead)
+	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd, diff.shouldExist, ahead, live)
 	removed := m.removeStaleAddresses(ctx, proto, listName, metricsProto, diff.toRemove)
 	// The decisions' durations count from the snapshot, fetched just before
 	// start; listedAt's clock (m.now) is the one the cache's ends use.
@@ -2022,11 +2027,13 @@ func (m *Manager) extendShortEntry(proto string, s shortEntry) (string, bool) {
 	updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, timeout)
 	switch {
 	case updateErr == nil:
-		m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
+		m.noteExtended(s.entry.Address, s.entry.ID, m.now().Add(target)) // from the reply, as in ban
 		return timeout, true
 	case errors.Is(updateErr, rosClient.ErrNotFound):
 		m.forgetEntry(s.entry.Address, s.entry.ID)
 	default:
+		// As in extendLive: the set may have reached the router.
+		m.forgetEnd(s.entry.Address)
 		m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
 		metrics.RecordError("update")
 	}
@@ -2225,8 +2232,10 @@ func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosCli
 // metrics. An address ahead of the stream (aheadOfStream) counts under its
 // decision's origin, as its live ban will find it cached and count nothing;
 // any other is one the router lost, and counts under "reconcile". It returns
-// the add error unless ctx is done.
-func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metricsProto string, toAdd []rosClient.BulkEntry, shouldExist map[string]*crowdsec.Decision, ahead map[string]bool) (int, error) {
+// the add error unless ctx is done. live is the live journal the pass planned
+// with: a live ban that came after it, during the adds, has counted its
+// decision itself, so the pass does not count it again.
+func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metricsProto string, toAdd []rosClient.BulkEntry, shouldExist map[string]*crowdsec.Decision, ahead map[string]bool, live map[string]liveDuringPass) (int, error) {
 	if len(toAdd) == 0 {
 		return 0, nil
 	}
@@ -2241,10 +2250,12 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 	confirmed := confirmedEntries(toAdd, failed)
 	m.addEntriesToCache(proto, confirmed)
 	m.markUncertain(proto, failed)
+	liveNow := m.liveFor(proto)
 	var changes changeLog
 	for _, entry := range confirmed {
 		addr := rosClient.NormalizeAddress(entry.Address, proto)
 		origin := "reconcile"
+		countedLive := liveBanSince(live, liveNow, addr)
 		event := changes.event(&m.logger).Str("address", entry.Address).Str("list", listName).Str("timeout", entry.Timeout)
 		if d := shouldExist[addr]; d != nil {
 			if ahead[addr] {
@@ -2252,8 +2263,10 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 			}
 			event = event.Str("origin", d.Origin).Str("scenario", d.Scenario)
 		}
-		event.Bool("ahead_of_stream", ahead[addr]).Msg("reconciliation added address")
-		metrics.RecordDecision("ban", metricsProto, origin)
+		event.Bool("ahead_of_stream", ahead[addr]).Bool("live_ban_during_add", countedLive).Msg("reconciliation added address")
+		if !countedLive {
+			metrics.RecordDecision("ban", metricsProto, origin)
+		}
 	}
 	changes.done(&m.logger, "reconciliation added more addresses")
 	metrics.ObserveOperationDuration("bulk_add", time.Since(addStart))
@@ -2352,6 +2365,14 @@ func (m *Manager) knownAddress(addr string) (id string, known bool) {
 	id, cached := m.addressCache[addr]
 	_, uncertain := m.uncertain[addr]
 	return id, cached || uncertain
+}
+
+// forgetEnd records that when addr's entry ends is not known: a write to its
+// timeout failed, maybe after reaching the router.
+func (m *Manager) forgetEnd(addr string) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	delete(m.addressEnds, addr)
 }
 
 // ranOutSlack is how long after its cached end an entry is surely gone. The

@@ -274,3 +274,15 @@ func aheadOfStream(proto string, decisions []*crowdsec.Decision, toAdd []rosClie
 	}
 	return ahead
 }
+
+// liveBanSince reports whether a live ban for addr came after the journal
+// copy before was taken: now (a later copy) holds a ban record for it that
+// before did not. That ban was applied, and counted if it added, on its own.
+func liveBanSince(before, now map[string]liveDuringPass, addr string) bool {
+	e, ok := now[addr]
+	if !ok || !e.ban {
+		return false
+	}
+	prev, had := before[addr]
+	return !had || prev.d != e.d
+}

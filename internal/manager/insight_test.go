@@ -17,6 +17,20 @@ import (
 	ros "github.com/jmrplens/cs-routeros-bouncer/internal/routeros"
 )
 
+// bulkHookROS runs before ahead of each bulk add, to put a live decision
+// inside a pass's adds.
+type bulkHookROS struct {
+	*mockROS
+	before func()
+}
+
+func (h *bulkHookROS) BulkAddAddresses(ctx context.Context, proto, list string, entries []ros.BulkEntry) (int, []ros.BulkEntry, error) {
+	if h.before != nil {
+		h.before()
+	}
+	return h.mockROS.BulkAddAddresses(ctx, proto, list, entries)
+}
+
 // decisionCount reads crowdsec_bouncer_decisions_total for the labels from the
 // default registry the metrics package registers with.
 func decisionCount(t *testing.T, action, proto, origin string) float64 {
@@ -428,5 +442,121 @@ func TestStart_InitialBansNoteStreamed(t *testing.T) {
 	}
 	if seen != 77 {
 		t.Fatalf("expected the first periodic pass to see 77, got %d", seen)
+	}
+}
+
+// TestReconcile_LiveBanDuringAddsCountsOnce verifies that a live ban arriving
+// while the pass adds its address, the stream's next pull landing inside a
+// long bulk add, counts the decision once: the live ban counted it, so the
+// pass does not.
+func TestReconcile_LiveBanDuringAddsCountsOnce(t *testing.T) {
+	for name, streamedID := range map[string]int64{"ahead of the stream": 5, "lost by the router": 9} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			mock := &mockROS{bulkAddCount: 1}
+			h := &bulkHookROS{mockROS: mock}
+			mgr := newTestManager(mock, ipv4OnlyConfig())
+			mgr.ros = h
+			mgr.logger = zerolog.New(&logs)
+			mgr.noteStreamed(&crowdsec.Decision{ID: streamedID})
+			origin := "insight-during-" + fmt.Sprint(streamedID)
+			d := &crowdsec.Decision{ID: 7, Proto: "ip", Value: "10.0.0.9", Duration: time.Hour, Origin: origin}
+			mgr.beginPass()
+			h.before = func() {
+				streamed := *d
+				mgr.liveBan(&streamed)
+			}
+			total := func() float64 {
+				return decisionCount(t, "ban", "ipv4", origin) + decisionCount(t, "ban", "ipv4", "reconcile")
+			}
+			before := total()
+
+			if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{d}); err != nil {
+				t.Fatal(err)
+			}
+			mgr.settleLive()
+
+			if got := total() - before; got != 1 {
+				t.Fatalf("expected the decision counted once, got %v", got)
+			}
+			added := linesWith(logLines(t, &logs), "reconciliation added address")
+			if len(added) != 1 || added[0]["live_ban_during_add"] != true {
+				t.Fatalf("expected the line to say the live ban came during the add, got %v", added)
+			}
+		})
+	}
+}
+
+// TestReconcile_StaleLiveBanStillCounted verifies that a live ban noted before
+// the pass planned, which did nothing as the cache said the address was there,
+// leaves the pass to count the address it repairs.
+func TestReconcile_StaleLiveBanStillCounted(t *testing.T) {
+	mock := &mockROS{bulkAddCount: 1}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.cacheAddressUntil("10.0.0.8", "*9", time.Time{}) // stale: the router lost it
+	mgr.beginPass()
+	mgr.liveBan(&crowdsec.Decision{ID: 3, Proto: "ip", Value: "10.0.0.8", Duration: time.Hour, Origin: "insight-stale"})
+	before := decisionCount(t, "ban", "ipv4", "reconcile")
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{ID: 3, Proto: "ip", Value: "10.0.0.8", Duration: time.Hour, Origin: "insight-stale"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.settleLive()
+
+	if got := decisionCount(t, "ban", "ipv4", "reconcile") - before; got != 1 {
+		t.Fatalf("expected the pass to count the repaired address, got %v", got)
+	}
+}
+
+// TestUnban_AfterFailedExtensionRemoves verifies that an extension whose write
+// failed, maybe after reaching the router, leaves the entry's end unknown: an
+// early unban past its old end still removes it on the router.
+func TestUnban_AfterFailedExtensionRemoves(t *testing.T) {
+	for name, extend := range map[string]func(m *Manager, now time.Time){
+		"live": func(m *Manager, _ time.Time) {
+			m.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour}, true)
+		},
+		"pass": func(m *Manager, now time.Time) {
+			m.extendShortEntry("ip", shortEntry{
+				entry: ros.AddressEntry{ID: "*5", Address: "10.0.0.1", Timeout: "1m"},
+				want:  now.Add(24 * time.Hour),
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			mock := &mockROS{updateTimeoutErr: errors.New("i/o timeout")}
+			mgr := newTestManager(mock, baseConfig())
+			mgr.clock = func() time.Time { return now }
+			mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(time.Minute))
+			extend(mgr, now)
+
+			now = now.Add(2 * time.Minute)
+			mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1"}, true)
+
+			if len(mock.removeAddressCalls) == 0 {
+				t.Fatal("expected the unban to remove the entry on the router")
+			}
+		})
+	}
+}
+
+// TestBan_EndCountsFromReply verifies that the cached end of an added entry
+// counts from the router's reply, not from before the call: a slow add (a
+// duplicate's lookup walks the whole list) must not make the cache think the
+// entry ends before the router does.
+func TestBan_EndCountsFromReply(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{addAddressID: "*7"}
+	mock.addAddressHook = func() { now = now.Add(5 * time.Second) } // the call takes 5 s
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+
+	mgr.handleBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Minute})
+
+	if mgr.ranOut("10.0.0.1", now.Add(time.Minute)) {
+		t.Fatal("the cache took the entry as run out while the router still held it")
 	}
 }
