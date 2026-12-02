@@ -563,8 +563,8 @@ func TestBan_EndCountsFromReply(t *testing.T) {
 
 // TestReconcile_LeavesEntriesAboutToRunOut verifies that a pass does not
 // remove a stale entry with less than ranOutSlack left, as RouterOS drops it
-// itself, and that its decision's expiry then settles it without a call. A
-// stale entry with more time left, or none, is removed.
+// itself, and that its decision's expiry then makes no call: the pass took it
+// out of the cache. A stale entry with more time left, or none, is removed.
 func TestReconcile_LeavesEntriesAboutToRunOut(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	mock := &mockROS{listAddresses: []ros.AddressEntry{
@@ -602,5 +602,137 @@ func TestRunningOut(t *testing.T) {
 		if got := runningOut(timeout); got != want {
 			t.Errorf("runningOut(%q) = %v, want %v", timeout, got, want)
 		}
+	}
+}
+
+// gaugeValue reads crowdsec_bouncer_active_decisions for proto.
+func gaugeValue(t *testing.T, proto string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != "crowdsec_bouncer_active_decisions" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "proto" && l.GetValue() == proto {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// TestBan_CachedEntryRunOutAddsAgain verifies that a ban for an address whose
+// cached entry has already run out goes to the router: the entry is not there
+// to hold it, however close the two timeouts are.
+func TestBan_CachedEntryRunOutAddsAgain(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{addAddressID: "*8"}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(-4*time.Second))
+
+	if got := mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 30 * time.Second}, true); got != banAdded {
+		t.Fatalf("expected the ban added, got %v", got)
+	}
+	if len(mock.addAddressCalls) != 1 {
+		t.Fatalf("expected one add, got %+v", mock.addAddressCalls)
+	}
+	if id, _ := mgr.knownAddress("10.0.0.1"); id != "*8" {
+		t.Fatalf("expected the new entry cached, got %q", id)
+	}
+}
+
+// TestReconcile_RunningOutThenNewBanAdds is the case a review raised: a pass
+// leaves a stale entry with 1 s left to run out, and a new short ban for the
+// address arrives seconds later. It must reach the router.
+func TestReconcile_RunningOutThenNewBanAdds(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{
+		addAddressID: "*9",
+		listAddresses: []ros.AddressEntry{
+			{ID: "*1", Address: "10.0.0.1", Timeout: "1s", Comment: "crowdsec-bouncer|a"},
+		},
+	}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+	if err := mgr.reconcileAddresses(context.Background(), nil); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	now = now.Add(5 * time.Second)
+	mgr.handleBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 30 * time.Second})
+
+	if len(mock.addAddressCalls) != 1 {
+		t.Fatalf("expected the new ban added, got %+v", mock.addAddressCalls)
+	}
+}
+
+// TestReconcile_RunningOutExpiryKeepsGauge verifies that the expiry of an
+// entry a pass left to run out does not take it off the active-decision gauge
+// a second time: the pass already left it out.
+func TestReconcile_RunningOutExpiryKeepsGauge(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "0s", Comment: "crowdsec-bouncer|a"},
+		{ID: "*2", Address: "10.0.0.2", Timeout: "1h", Comment: "crowdsec-bouncer|b"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.2", Duration: time.Hour},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	before := gaugeValue(t, "ipv4")
+
+	now = now.Add(10 * time.Second)
+	mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1"}, true)
+
+	if got := gaugeValue(t, "ipv4"); got != before {
+		t.Fatalf("expected the gauge to stay at %v, got %v", before, got)
+	}
+}
+
+// TestLiveBanCounts covers who counts an address a pass added when the live
+// journal has a ban for it.
+func TestLiveBanCounts(t *testing.T) {
+	d1 := &crowdsec.Decision{Value: "10.0.0.1"}
+	d2 := &crowdsec.Decision{Value: "10.0.0.1"}
+	for name, tc := range map[string]struct {
+		before, now map[string]liveDuringPass
+		want        bool
+	}{
+		"no live ban":             {nil, nil, false},
+		"an unban":                {nil, map[string]liveDuringPass{"a": {d: d1}}, false},
+		"planned with":            {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
+		"since, counted":          {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, counted: true, done: true}}, true},
+		"since, still applying":   {nil, map[string]liveDuringPass{"a": {d: d1, ban: true}}, true},
+		"since, done, no count":   {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
+		"replaced since, counted": {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d2, ban: true, counted: true, done: true}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := liveBanCounts(tc.before, tc.now, "a"); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLiveBan_MarksDone verifies that a live ban during a pass is marked done
+// once applied, whatever its outcome.
+func TestLiveBan_MarksDone(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	mgr.cacheAddressUntil("10.0.0.1", "*1", time.Time{})
+	mgr.beginPass()
+	mgr.liveBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour}) // cached: no count
+	e := mgr.liveFor("ip")["10.0.0.1"]
+	if !e.done || e.counted {
+		t.Fatalf("expected done and not counted, got %+v", e)
 	}
 }

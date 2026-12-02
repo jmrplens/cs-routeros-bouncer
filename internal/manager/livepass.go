@@ -40,6 +40,9 @@ type liveDuringPass struct {
 	// holds the address or the router refused it; trying again would get the
 	// same answer.
 	settled bool
+	// done: the live path has finished applying it. Until then its outcome,
+	// and whether it counts, is not known.
+	done bool
 }
 
 // owned reports whether the live path acted on the router for e's address,
@@ -98,6 +101,7 @@ func (m *Manager) markSettled(e *liveDuringPass) {
 func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
 	m.noteStreamed(d)
 	e := m.noteLive(d, true)
+	defer m.markDone(e)
 	switch m.ban(d, true) {
 	case banAdded:
 		m.markCounted(e)
@@ -108,6 +112,16 @@ func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
 	case banIgnored, banCached:
 	}
 	return false
+}
+
+// markDone records that the live path finished applying e.
+func (m *Manager) markDone(e *liveDuringPass) {
+	if e == nil {
+		return
+	}
+	m.passMu.Lock()
+	defer m.passMu.Unlock()
+	e.done = true
 }
 
 // liveUnban is the decision loop's unban: noted for the running pass, if any,
@@ -275,14 +289,19 @@ func aheadOfStream(proto string, decisions []*crowdsec.Decision, toAdd []rosClie
 	return ahead
 }
 
-// liveBanSince reports whether a live ban for addr came after the journal
-// copy before was taken: now (a later copy) holds a ban record for it that
-// before did not. That ban was applied, and counted if it added, on its own.
-func liveBanSince(before, now map[string]liveDuringPass, addr string) bool {
+// liveBanCounts reports whether a live ban for addr, one that came after the
+// journal copy before was taken (now, a later copy, holds a ban record for it
+// that before did not), counts the decision instead of the pass: it counted
+// it, or it is still being applied and will count it if it adds. One that
+// finished without counting, as the pass's adds had cached the address by
+// then, leaves the count to the pass.
+func liveBanCounts(before, now map[string]liveDuringPass, addr string) bool {
 	e, ok := now[addr]
 	if !ok || !e.ban {
 		return false
 	}
-	prev, had := before[addr]
-	return !had || prev.d != e.d
+	if prev, had := before[addr]; had && prev.d == e.d {
+		return false
+	}
+	return e.counted || !e.done
 }

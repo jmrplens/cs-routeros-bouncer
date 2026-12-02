@@ -37,9 +37,9 @@ crowdsec_bouncer_active_decisions{proto="ipv6"}
 
 Active decisions broken down by their source. Incremented and decremented in real time during streaming, and rewritten by every reconciliation pass that reads all the lists: an origin whose decisions have all gone drops to 0.
 
-| Label    | Values                                            | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `origin` | `crowdsec`, `cscli`, `CAPI`, `lists`, `reconcile` | Source of the decision, passed through from CrowdSec verbatim. Blocklist subscriptions all report the literal `lists`, whatever the list is named. `reconcile` is the bouncer's own label for entries re-applied by a reconciliation pass: what the first pass after a start adds, entries the router lost since, and the removals of entries no active decision wants. A decision a pass applies before the stream delivers it counts under its own origin |
+| Label    | Values                                            | Description                                                                                                                                                                                                                               |
+| -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `origin` | `crowdsec`, `cscli`, `CAPI`, `lists`, `reconcile` | Source of the decision, passed through from CrowdSec verbatim. Blocklist subscriptions all report the literal `lists`, whatever the list is named. `reconcile` is the bouncer's own label for entries re-applied by a reconciliation pass |
 
 ```text
 # Active decisions by origin
@@ -56,7 +56,7 @@ crowdsec_bouncer_active_decisions_by_origin{origin="CAPI"}
 <Badge text="Counter" variant="success" />
 <Badge text="Labels: action, proto, origin" variant="default" />
 
-Total number of decisions processed since startup. Counts both bans (`action="ban"`) and unbans (`action="unban"`), with `proto` (`ipv4`/`ipv6`) and the decision `origin`.
+Total number of decisions processed since startup. Counts both bans (`action="ban"`) and unbans (`action="unban"`), with `proto` (`ipv4`/`ipv6`) and the decision `origin`. `origin="reconcile"` counts what a reconciliation pass re-applies: what the first pass after a start adds, entries the router lost since, and the removals of entries no active decision wants. A decision a pass applies before the stream delivers it counts under its own origin, once.
 
 ```text
 # Ban rate per minute by origin
