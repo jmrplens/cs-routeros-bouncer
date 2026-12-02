@@ -14,7 +14,7 @@ Una decisión puede descartarse en dos sitios: en la **Local API**, que nunca en
 ```mermaid
 flowchart TB
     accTitle: Dónde puede descartarse una decisión de CrowdSec antes de llegar al router
-    accDescr: Tres carriles. En el primero, la Local API aplica los filtros de scope, origen y escenario que viajan en la consulta del bouncer, más un filtro de tipo en la instantánea de reconciliación mientras el conjunto de tipos aplicados sea el predeterminado, así que lo que excluyen nunca se envía y nada local lo registra. En el segundo, primero se descarta la decisión nueva que no trae duración; toda decisión que queda, expiraciones incluidas, se descarta después si su tipo no está en el conjunto que aplica y si su familia de protocolo está desactivada, todo ello sin dejar registro. Una duración que no puede analizar se advierte y se aplica como cuatro horas en lugar de descartarse. Un ban cuya dirección ya está en la caché en memoria se omite sin llamar a la API, y una expiración se omite si su dirección no está en la caché o ya no está en el router. En el tercero, lo que queda se añade a la address-list o se elimina de ella.
+    accDescr: Tres carriles. En el primero, la Local API aplica los filtros de scope, origen y escenario que viajan en la consulta del bouncer, más un filtro de tipo en la instantánea de reconciliación mientras el conjunto de tipos aplicados sea el predeterminado, así que lo que excluyen nunca se envía y nada local lo registra. En el segundo, primero se descarta la decisión nueva que no trae duración; toda decisión que queda, expiraciones incluidas, se descarta después si su tipo no está en el conjunto que aplica y si su familia de protocolo está desactivada, todo ello sin dejar registro. Una duración que no puede analizar se advierte y se aplica como cuatro horas en lugar de descartarse. Un ban cuya dirección ya está en la caché en memoria se omite sin llamar a la API, y una expiración se omite si su dirección no está en la caché, si el timeout de su entrada en caché ya se agotó o si ya no está en el router. En el tercero, lo que queda se añade a la address-list o se elimina de ella.
     subgraph LAPI["Carril 1 · LAPI de CrowdSec, lado servidor"]
         ALL["Todas las decisiones que tiene la LAPI"]
         ALL -. "scope, origen, escenario" .-> N1["Nunca se envía, nunca se registra"]
@@ -49,7 +49,7 @@ flowchart TB
     end
 ```
 
-Dos detalles que los carriles aplanan. La exigencia de duración vale para los bans y para toda decisión de una instantánea de reconciliación, pero no para las expiraciones, que llegan sin ella con normalidad. Y el carril de expiración esconde una lectura: primero se consulta la caché y solo si la dirección está en ella el bouncer busca la entrada en el router, que es donde queda fuera una entrada que mientras tanto expiró en MikroTik.
+Dos detalles que los carriles aplanan. La exigencia de duración vale para los bans y para toda decisión de una instantánea de reconciliación, pero no para las expiraciones, que llegan sin ella con normalidad. Y el carril de expiración esconde una lectura: primero se consulta la caché y solo si la dirección está en ella el bouncer busca la entrada en el router, que es donde queda fuera una entrada que mientras tanto expiró en MikroTik. La caché guarda además cuándo termina cada entrada, así que una entrada cuyo timeout se agotó hace más de dos segundos no necesita lectura alguna: RouterOS ya la quitó y la expiración se resuelve sin llamada. Es el caso habitual, porque una entrada termina con su decisión y la expiración llega con la siguiente consulta del stream.
 
 <Steps>
 
@@ -120,7 +120,7 @@ Usa `scenarios_containing` para quedarte solo con los escenarios que coinciden. 
 Cuando la misma IP aparece en varias decisiones (por ejemplo, con distintos escenarios u orígenes), el bouncer lo gestiona de forma eficiente:
 
 1. **Durante los bans**: consulta primero la caché en memoria. Si ya se sabe que la dirección está presente, la llamada a la API de RouterOS se omite.
-2. **Durante los unbans**: consulta primero la caché en memoria y solo elimina de MikroTik si la IP está realmente presente
+2. **Durante los unbans**: consulta primero la caché en memoria y solo elimina de MikroTik si la IP está realmente presente; una entrada cuyo timeout en caché ya se agotó no se toca, porque RouterOS ya la quitó
 3. **Al arrancar y en la reconciliación periódica**: el recolector de decisiones deduplica las IPs antes de la reconciliación
 4. **Tras fallos de caché**: si RouterOS aun así responde con `already have such entry`, el bouncer lo trata como un conflicto a nivel de dispositivo, mantiene la sesión de API abierta, localiza la entrada existente, actualiza su timeout/comentario y registra la dirección en la caché. Esta ruta de escritura solo ocurre cuando la dirección faltaba en la caché local.
 

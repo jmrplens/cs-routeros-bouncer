@@ -35,7 +35,7 @@ crowdsec_bouncer_active_decisions{proto="ipv6"}
 <Badge text="Gauge" variant="note" />
 <Badge text="Labels: origin" variant="default" />
 
-Active decisions broken down by their source. Incremented and decremented in real time during streaming, and rewritten by every reconciliation pass that reads all the lists: an origin whose decisions have all gone drops to 0.
+The addresses the bouncer holds on the router, broken down by the source of the decision each entry lasts for: the longest decision on the address. An address moves to another origin when a longer decision from it arrives, and leaves the gauge when its entry is removed or runs out, so an origin whose decisions have all gone drops to 0. A decision whose address could not be added, or is held by an entry the bouncer does not own, is not counted here, unlike in `crowdsec_bouncer_active_decisions`.
 
 | Label    | Values                                            | Description                                                                                                                                                                                                                               |
 | -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -56,7 +56,7 @@ crowdsec_bouncer_active_decisions_by_origin{origin="CAPI"}
 <Badge text="Counter" variant="success" />
 <Badge text="Labels: action, proto, origin" variant="default" />
 
-Total number of decisions processed since startup. Counts both bans (`action="ban"`) and unbans (`action="unban"`), with `proto` (`ipv4`/`ipv6`) and the decision `origin`.
+Total number of decisions processed since startup. Counts both bans (`action="ban"`) and unbans (`action="unban"`), with `proto` (`ipv4`/`ipv6`) and the decision `origin`. `origin="reconcile"` counts what a reconciliation pass re-applies: what the first pass after a start adds, entries the router lost since, and the removals of entries no active decision wants. A decision a pass applies before the stream delivers it counts under its own origin, once.
 
 ```text
 # Ban rate per minute by origin

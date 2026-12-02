@@ -738,11 +738,12 @@ func TestStart_DeleteChDrainFiltersDuringCollect(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Firewall.IPv6.Enabled = false
 	mgr := newTestManager(mock, cfg)
-	banCh := make(chan *crowdsec.Decision, 2)
-	deleteCh := make(chan *crowdsec.Decision, 1)
+	// One channel, as startCrowdSecStream gives: the deletion is marked.
+	banCh := make(chan *crowdsec.Decision, 3)
+	var deleteCh chan *crowdsec.Decision
 	errCh := make(chan error, 1)
 	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban"}
-	deleteCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban"}
+	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban", Deleted: true}
 	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.100", Origin: "cscli", Type: "ban"}
 
 	initialBans, initialDeletes, err := mgr.collectInitialDecisions(context.Background(), banCh, deleteCh, errCh, (&mockStream{}).Synced())
@@ -1255,7 +1256,7 @@ func TestReconcileAddresses_ShutdownSkipsRemovals(t *testing.T) {
 			mgr.pool = pool
 		}
 
-		if _, err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err != nil {
+		if err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err != nil {
 			t.Fatalf("pooled=%v: unexpected error %v", pooled, err)
 		}
 		if len(mock.removeAddressCalls) != 0 || pool.removeCtx != nil {
@@ -1270,7 +1271,7 @@ func TestReconcileAddresses_ShutdownSkipsRemovals(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Firewall.IPv6.Enabled = false
 	mgr := newTestManager(mock, cfg)
-	if _, err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
 	if len(mock.removeAddressCalls) != 1 {
@@ -1288,7 +1289,7 @@ func TestAddMissingAddresses_ShutdownIsNoWarning(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	mgr.addMissingAddresses(ctx, "ip", "list", "ipv4", []ros.BulkEntry{{Address: "1.1.1.1"}, {Address: "2.2.2.2"}})
+	mgr.addMissingAddresses(ctx, "ip", "list", "ipv4", []ros.BulkEntry{{Address: "1.1.1.1"}, {Address: "2.2.2.2"}}, passAdds{})
 
 	if strings.Contains(logs.String(), "failed to add") || !strings.Contains(logs.String(), "shutdown stopped the adds") {
 		t.Fatalf("expected one shutdown line and no add failure, got %s", logs.String())
@@ -1305,7 +1306,7 @@ func TestReconcileProtocolAddresses_ShutdownListingIsNoError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err == nil {
+	if err := mgr.reconcileProtocolAddresses(ctx, "ip", nil, time.Now()); err == nil {
 		t.Fatal("expected the listing error back")
 	}
 	if strings.Contains(logs.String(), "error listing") || !strings.Contains(logs.String(), "shutdown stopped the address-list read") {
@@ -1397,7 +1398,7 @@ func TestUncertain_IPv4MappedSettledByIPListing(t *testing.T) {
 	if _, ok := mgr.uncertain["10.0.0.1"]; !ok {
 		t.Fatal("expected the failed ban uncertain before the listing")
 	}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
 	mgr.handleUnban(&crowdsec.Decision{Proto: "ip", Value: "::ffff:10.0.0.1"})
@@ -2222,40 +2223,42 @@ func TestReconcileAddresses_OriginTracking(t *testing.T) {
 	}
 }
 
-// TestReconcileAddresses_RetiresVanishedOrigin verifies that a complete pass
-// zeroes an origin with no decisions left: CAPI's count stayed on the gauge
-// after its decisions were deleted, because only the origins still present
-// were ever written.
+// TestReconcileAddresses_RetiresVanishedOrigin verifies that an origin whose
+// entries a pass removes drops to 0: CAPI's count once stayed on the gauge
+// after its decisions were deleted.
 func TestReconcileAddresses_RetiresVanishedOrigin(t *testing.T) {
-	metrics.ReplaceActiveDecisionsByOrigin(map[string]int64{"CAPI": 9823, "crowdsec": 1})
-	mock := &mockROS{bulkAddCount: 1}
+	mock := &mockROS{bulkAddCount: 1, addAddressID: "*2", listAddresses: []ros.AddressEntry{
+		{ID: "*2", Address: "2.2.2.2", Timeout: "59m", Comment: "crowdsec-bouncer|capi"},
+	}}
 	cfg := baseConfig()
 	cfg.Firewall.IPv6.Enabled = false
 	mgr := newTestManager(mock, cfg)
+	mgr.ban(&crowdsec.Decision{Value: "2.2.2.2", Proto: "ip", Duration: time.Hour, Origin: "retire-CAPI"}, true)
 
 	mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
-		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "crowdsec", Scenario: "ssh-bf"},
+		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "retire-crowdsec", Scenario: "ssh-bf"},
 	})
 
 	got := metrics.GetActiveDecisionsByOrigin()
-	if len(got) != 1 || got["crowdsec"] != 1 {
-		t.Fatalf("want only crowdsec=1 after the pass, got %v", got)
+	if got["retire-CAPI"] != 0 || got["retire-crowdsec"] != 1 {
+		t.Fatalf("want retire-CAPI gone and retire-crowdsec=1 after the pass, got %v", got)
 	}
 }
 
 // TestReconcileAddresses_FailedPassKeepsOrigins verifies that a pass that could
-// not read a list does not zero origins: it does not know their counts.
+// not read a list leaves the origins of the addresses on it as they were.
 func TestReconcileAddresses_FailedPassKeepsOrigins(t *testing.T) {
-	metrics.ReplaceActiveDecisionsByOrigin(map[string]int64{"CAPI": 5})
-	mock := &mockROS{listAddressesErr: errors.New("connection reset")}
+	mock := &mockROS{addAddressID: "*1"}
 	mgr := newTestManager(mock, baseConfig())
+	mgr.ban(&crowdsec.Decision{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "failed-CAPI"}, true)
+	mock.listAddressesErr = errors.New("connection reset")
 
 	mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
-		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "crowdsec"},
+		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "failed-crowdsec"},
 	})
 
-	if got := metrics.GetActiveDecisionsByOrigin(); got["CAPI"] != 5 {
-		t.Fatalf("a failed pass must leave CAPI at 5, got %v", got)
+	if got := metrics.GetActiveDecisionsByOrigin(); got["failed-CAPI"] != 1 || got["failed-crowdsec"] != 0 {
+		t.Fatalf("a failed pass must leave failed-CAPI at 1, got %v", got)
 	}
 }
 
@@ -3187,23 +3190,26 @@ func TestReconcileAddresses_ReportsAddError(t *testing.T) {
 }
 
 // TestReconcileAddresses_AddErrorStillRetiresOrigins verifies that a pass
-// whose adds failed but whose lists were read zeroes a vanished origin: it
-// reports the error and still knows every origin's count.
+// whose adds failed but whose list was read still takes the entries it
+// removes off their origin, and does not count an address it could not add:
+// the per-origin gauge counts what the router holds.
 func TestReconcileAddresses_AddErrorStillRetiresOrigins(t *testing.T) {
-	metrics.ReplaceActiveDecisionsByOrigin(map[string]int64{"CAPI": 5})
-	mock := &mockROS{bulkAddFailN: 1, bulkAddErr: errors.New("timeout")}
+	mock := &mockROS{addAddressID: "*2", bulkAddFailN: 1, bulkAddErr: errors.New("timeout"), listAddresses: []ros.AddressEntry{
+		{ID: "*2", Address: "2.2.2.2", Timeout: "59m", Comment: "crowdsec-bouncer|capi"},
+	}}
 	cfg := baseConfig()
 	cfg.Firewall.IPv6.Enabled = false
 	mgr := newTestManager(mock, cfg)
+	mgr.ban(&crowdsec.Decision{Value: "2.2.2.2", Proto: "ip", Duration: time.Hour, Origin: "adderr-CAPI"}, true)
 
 	err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
-		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "crowdsec"},
+		{Value: "1.1.1.1", Proto: "ip", Duration: time.Hour, Origin: "adderr-crowdsec"},
 	})
 	if err == nil {
 		t.Fatal("expected the add error reported")
 	}
-	if got := metrics.GetActiveDecisionsByOrigin(); len(got) != 1 || got["crowdsec"] != 1 {
-		t.Fatalf("want only crowdsec=1 after a pass that read its list, got %v", got)
+	if got := metrics.GetActiveDecisionsByOrigin(); got["adderr-CAPI"] != 0 || got["adderr-crowdsec"] != 0 {
+		t.Fatalf("want neither origin counted after the pass, got %v", got)
 	}
 }
 
@@ -3221,7 +3227,7 @@ func TestReconcileAddresses_CanceledAddsNoError(t *testing.T) {
 		return nil
 	}
 
-	if _, err := mgr.reconcileProtocolAddresses(ctx, "ip", decisions, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(ctx, "ip", decisions, time.Now()); err != nil {
 		t.Fatalf("expected no error after a shutdown, got %v", err)
 	}
 }
@@ -3425,7 +3431,7 @@ func TestBulkAddMethod(t *testing.T) {
 // per-entry path reported, so a live unban removes them without a lookup.
 func TestAddEntriesToCacheKeepsIDs(t *testing.T) {
 	mgr := newTestManager(&mockROS{}, baseConfig())
-	mgr.addEntriesToCache("ip", []ros.BulkEntry{{Address: "1.1.1.1", ID: "*A1"}, {Address: "2.2.2.2"}})
+	mgr.addEntriesToCache("ip", []ros.BulkEntry{{Address: "1.1.1.1", ID: "*A1"}, {Address: "2.2.2.2"}}, nil)
 	if got := mgr.addressCache["1.1.1.1"]; got != "*A1" {
 		t.Fatalf("expected the cached id *A1, got %q", got)
 	}
@@ -3569,7 +3575,7 @@ func TestReconcileProtocolAddresses_LogsThrottledTime(t *testing.T) {
 	mgr.logger = zerolog.New(&logs)
 	mgr.pacer = &fakePacer{waitedSeq: []time.Duration{0, 2 * time.Second}}
 
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(logs.String(), `"throttled":2000`) {

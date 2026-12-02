@@ -25,6 +25,10 @@ import (
 
 // Decision represents a parsed CrowdSec decision.
 type Decision struct {
+	// ID is the Local API's id of the decision, 0 when it sent none. The Local
+	// API numbers decisions in the order it stores them, and its stream sends
+	// the new ones in that order (1.8.2 pages them by id, id_gt).
+	ID       int64
 	Value    string        // IP or range
 	Proto    string        // "ip" or "ipv6"
 	Duration time.Duration // ban duration (0 = indefinite)
@@ -32,6 +36,9 @@ type Decision struct {
 	Scenario string
 	Type     string // "ban", etc.
 	IsRange  bool   // true if CIDR range
+	// Deleted marks a decision the stream forwards as deleted. A consumer
+	// that passes Run one channel for both gets them in the stream's order.
+	Deleted bool
 }
 
 // Stream wraps the CrowdSec StreamBouncer for decision streaming.
@@ -270,6 +277,7 @@ func (s *Stream) forwardBatch(
 	ch chan<- *Decision,
 ) bool {
 	for _, parsed := range parseDecisionBatch(decisions, isBan, s.enforcedTypes) {
+		parsed.Deleted = !isBan
 		if isBan {
 			s.logger.Debug().
 				Str("value", parsed.Value).
@@ -406,6 +414,7 @@ func parseDecision(d *models.Decision, enforced map[string]struct{}) *Decision {
 	isRange := IsRange(value)
 
 	return &Decision{
+		ID:       d.ID,
 		Value:    value,
 		Proto:    proto,
 		Duration: duration,

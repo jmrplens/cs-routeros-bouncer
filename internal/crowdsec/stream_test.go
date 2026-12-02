@@ -341,8 +341,8 @@ func TestRunDeleteDecisions(t *testing.T) {
 
 	select {
 	case d := <-deleteCh:
-		if d.Value != "10.0.0.1" {
-			t.Errorf("Value = %q, want 10.0.0.1", d.Value)
+		if d.Value != "10.0.0.1" || !d.Deleted {
+			t.Errorf("got %q Deleted=%v, want 10.0.0.1 marked Deleted", d.Value, d.Deleted)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for delete decision")
@@ -862,5 +862,33 @@ func TestRunSyncedOnEmptyAnswer(t *testing.T) {
 	case <-s.Synced():
 	case <-time.After(2 * time.Second):
 		t.Fatal("Synced not closed after an empty answer")
+	}
+}
+
+// TestRunOneChannelKeepsOrder verifies that with one channel for both, a
+// pull's bans come before its deletions, marked, and pulls in order.
+func TestRunOneChannelKeepsOrder(t *testing.T) {
+	mb := NewMockBouncer()
+	s := newTestStream(mb)
+	ch := make(chan *Decision, 10)
+	go func() { _ = s.Run(t.Context(), ch, ch) }()
+	ban := func(v string) *models.Decision {
+		return &models.Decision{Value: new(v), Type: new("ban"), Duration: new("1h"), Origin: new("cscli")}
+	}
+	mb.DecisionCh <- &models.DecisionsStreamResponse{New: models.GetDecisionsResponse{ban("10.0.0.1")}, Deleted: models.GetDecisionsResponse{ban("10.0.0.2")}}
+	mb.DecisionCh <- &models.DecisionsStreamResponse{New: models.GetDecisionsResponse{ban("10.0.0.2")}}
+	want := []struct {
+		v       string
+		deleted bool
+	}{{"10.0.0.1", false}, {"10.0.0.2", true}, {"10.0.0.2", false}}
+	for i, w := range want {
+		select {
+		case d := <-ch:
+			if d.Value != w.v || d.Deleted != w.deleted {
+				t.Fatalf("decision %d: got %s Deleted=%v, want %s Deleted=%v", i, d.Value, d.Deleted, w.v, w.deleted)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for decision %d", i)
+		}
 	}
 }

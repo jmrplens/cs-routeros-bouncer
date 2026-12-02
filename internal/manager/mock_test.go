@@ -55,6 +55,7 @@ type mockROS struct {
 	identityErr       error
 	maxSessions       int
 	addAddressID      string
+	addAddressHook    func() // runs inside AddAddress, e.g. to move a test clock
 	addAddressErr     error
 	findAddressEntry  *ros.AddressEntry
 	findAddressErr    error
@@ -203,6 +204,9 @@ func (m *mockROS) AddAddress(proto, list, address, timeout, comment string) (str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAddressCalls = append(m.addAddressCalls, addAddressCall{proto, list, address, timeout, comment})
+	if m.addAddressHook != nil {
+		m.addAddressHook()
+	}
 	return m.addAddressID, m.addAddressErr
 }
 

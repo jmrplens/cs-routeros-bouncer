@@ -40,6 +40,16 @@ type liveDuringPass struct {
 	// holds the address or the router refused it; trying again would get the
 	// same answer.
 	settled bool
+	// done: the live path has finished applying it. Until then its outcome,
+	// and whether it counts, is not known.
+	done bool
+	// passDeferred: a pass added the address while the live path was still
+	// applying it, and left the count to it (liveBanCounts). settleLive
+	// counts it if the live path did not.
+	passDeferred bool
+	// self is the journal's record, for a copy (liveFor) to reach it after a
+	// later decision has replaced it in the journal.
+	self *liveDuringPass
 }
 
 // owned reports whether the live path acted on the router for e's address,
@@ -68,8 +78,14 @@ func (m *Manager) noteLive(d *crowdsec.Decision, ban bool) *liveDuringPass {
 	if m.passLive == nil {
 		return nil
 	}
+	key := rosClient.NormalizeAddress(d.Value, d.Proto)
+	if prev := m.passLive[key]; prev != nil {
+		// The decision loop applies one decision at a time: prev is done.
+		recordDeferred(prev)
+	}
 	e := &liveDuringPass{d: d, ban: ban}
-	m.passLive[rosClient.NormalizeAddress(d.Value, d.Proto)] = e
+	e.self = e
+	m.passLive[key] = e
 	return e
 }
 
@@ -96,7 +112,9 @@ func (m *Manager) markSettled(e *liveDuringPass) {
 // liveBan is the decision loop's ban: noted for the running pass, if any,
 // then applied as handleBan applies it.
 func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
+	m.noteStreamed(d)
 	e := m.noteLive(d, true)
+	defer m.markDone(e)
 	switch m.ban(d, true) {
 	case banAdded:
 		m.markCounted(e)
@@ -107,6 +125,33 @@ func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
 	case banIgnored, banCached:
 	}
 	return false
+}
+
+// markPassDeferred records that the pass left its count to rec, a live ban
+// still being applied when the pass looked. If a later decision has replaced
+// rec in the journal since, rec is done, as the decision loop applies one
+// decision at a time, and settleLive will not see it: it is counted now if
+// nothing counted it.
+func (m *Manager) markPassDeferred(rec *liveDuringPass) {
+	if rec == nil {
+		return
+	}
+	m.passMu.Lock()
+	defer m.passMu.Unlock()
+	rec.passDeferred = true
+	if rec.done && m.passLive[rosClient.NormalizeAddress(rec.d.Value, rec.d.Proto)] != rec {
+		recordDeferred(rec)
+	}
+}
+
+// markDone records that the live path finished applying e.
+func (m *Manager) markDone(e *liveDuringPass) {
+	if e == nil {
+		return
+	}
+	m.passMu.Lock()
+	defer m.passMu.Unlock()
+	e.done = true
 }
 
 // liveUnban is the decision loop's unban: noted for the running pass, if any,
@@ -186,8 +231,15 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	}
 	for _, e := range live {
 		if e.ban {
-			if !e.settled && m.ban(e.d, !e.counted) == banFailed {
+			outcome := banLeftAlone
+			if !e.settled {
+				outcome = m.ban(e.d, !e.counted)
+			}
+			if outcome == banFailed {
 				reconcileOwed = true
+			}
+			if outcome != banAdded {
+				recordDeferred(e)
 			}
 			continue
 		}
@@ -197,34 +249,42 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	return reconcileOwed
 }
 
+// recordDeferred counts e, a finished live ban the pass left its count to,
+// if nothing counted it: the pass added its address, so it took effect. It
+// runs when settleLive is done with e, unless settleLive's own ban added and
+// counted it, or when a later live decision replaces e in the journal.
+func recordDeferred(e *liveDuringPass) {
+	if e.ban && e.passDeferred && !e.counted {
+		e.counted = true
+		metrics.RecordDecision("ban", metricsProtoName(e.d.Proto), e.d.Origin)
+	}
+}
+
 // recountActive sets the active-decision gauges from what the pass expected
 // for each protocol it read and the last word of each live decision: what the
-// gauges would show had the decisions waited for the pass to end. Like
-// reconcileAddresses, it replaces the per-origin gauge only when the pass read
-// every list.
+// gauges would show had the decisions waited for the pass to end. The
+// per-origin gauge counts the cache's origins: an address the pass left to
+// the live path that has none yet, as its live ban found it cached by the
+// pass's adds, gets its longest decision's, as in the pass's plan.
 func (m *Manager) recountActive(live map[string]*liveDuringPass, desired map[string]map[string]*crowdsec.Decision) {
-	origins := map[string]int64{}
 	for proto, expected := range desired {
 		merged := maps.Clone(expected)
+		touched := make(map[string]*crowdsec.Decision)
 		for addr, e := range live {
 			if e.d.Proto != proto {
 				continue
 			}
-			if e.ban {
-				merged[addr] = e.d
-			} else {
+			if !e.ban {
 				delete(merged, addr)
+				continue
 			}
+			if kept, ok := merged[addr]; !ok || outlasts(e.d, kept) {
+				merged[addr] = e.d
+			}
+			touched[addr] = merged[addr]
 		}
+		m.noteMissingOrigins(touched)
 		metrics.SetActiveDecisions(metricsProtoName(proto), len(merged))
-		mergeOriginCounts(origins, originCounts(merged))
-	}
-	if len(desired) == len(m.enabledProtos()) {
-		metrics.ReplaceActiveDecisionsByOrigin(origins)
-		return
-	}
-	for origin, count := range origins {
-		metrics.SetActiveDecisionsByOrigin(origin, count)
 	}
 }
 
@@ -234,4 +294,60 @@ func (m *Manager) dropPassJournal() {
 	m.passMu.Lock()
 	defer m.passMu.Unlock()
 	m.passLive, m.passDesired = nil, nil
+}
+
+// noteStreamed records that the stream has handed d to the manager: no pass
+// counts its id, or a lower one, as ahead of the stream any more.
+func (m *Manager) noteStreamed(d *crowdsec.Decision) {
+	if d == nil {
+		return
+	}
+	for {
+		seen := m.streamedID.Load()
+		if d.ID <= seen || m.streamedID.CompareAndSwap(seen, d.ID) {
+			return
+		}
+	}
+}
+
+// aheadOfStream returns the addresses of toAdd none of whose decisions in
+// the pass's snapshot the stream had handed over at streamed: the pass adds
+// them before their live ban, which then finds them cached. A decision
+// without an id counts as handed over.
+func aheadOfStream(proto string, decisions []*crowdsec.Decision, toAdd []rosClient.BulkEntry, streamed int64) map[string]bool {
+	if len(toAdd) == 0 {
+		return nil
+	}
+	ahead := make(map[string]bool, len(toAdd))
+	for _, entry := range toAdd {
+		ahead[rosClient.NormalizeAddress(entry.Address, proto)] = true
+	}
+	for _, d := range decisions {
+		if d.Proto != proto || d.ID > streamed {
+			continue
+		}
+		addr := rosClient.NormalizeAddress(d.Value, proto)
+		if ahead[addr] {
+			ahead[addr] = false
+		}
+	}
+	return ahead
+}
+
+// liveBanCounts reports whether a live ban for addr, one the pass did not
+// plan with as finished (before, the journal copy the pass planned with, had
+// no record for it, another decision, or one still being applied), counts the
+// decision instead of the pass: it counted it, or it is still being applied
+// (the pass then marks it passDeferred). One that finished without counting,
+// as the pass's adds had cached the address by then, leaves the count to the
+// pass.
+func liveBanCounts(before, now map[string]liveDuringPass, addr string) bool {
+	e, ok := now[addr]
+	if !ok || !e.ban {
+		return false
+	}
+	if prev, had := before[addr]; had && prev.d == e.d && prev.done {
+		return false
+	}
+	return e.counted || !e.done
 }

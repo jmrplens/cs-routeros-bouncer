@@ -35,7 +35,7 @@ crowdsec_bouncer_active_decisions{proto="ipv6"}
 <Badge text="Gauge" variant="note" />
 <Badge text="Etiquetas: origin" variant="default" />
 
-Decisiones activas desglosadas por su fuente. Se incrementa y decrementa en tiempo real durante el streaming, y la reescribe cada pasada de reconciliación que lee todas las listas: un origen al que no le quedan decisiones baja a 0.
+Las direcciones que el bouncer tiene en el router, desglosadas por la fuente de la decisión para la que dura cada entrada: la decisión más larga de la dirección. Una dirección pasa a otro origen cuando llega una decisión más larga de él, y sale del gauge cuando su entrada se quita o caduca, así que un origen al que no le quedan decisiones baja a 0. Una decisión cuya dirección no se pudo añadir, o que ocupa una entrada que no es del bouncer, no cuenta aquí, a diferencia de `crowdsec_bouncer_active_decisions`.
 
 | Etiqueta | Valores                                           | Descripción                                                                                                                                                                                                                                                          |
 | -------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -56,7 +56,7 @@ crowdsec_bouncer_active_decisions_by_origin{origin="CAPI"}
 <Badge text="Counter" variant="success" />
 <Badge text="Etiquetas: action, proto, origin" variant="default" />
 
-Número total de decisiones procesadas desde el arranque. Cuenta tanto los baneos (`action="ban"`) como los desbaneos (`action="unban"`), con `proto` (`ipv4`/`ipv6`) y el `origin` de la decisión.
+Número total de decisiones procesadas desde el arranque. Cuenta tanto los baneos (`action="ban"`) como los desbaneos (`action="unban"`), con `proto` (`ipv4`/`ipv6`) y el `origin` de la decisión. `origin="reconcile"` cuenta lo que una pasada de reconciliación reaplica: lo que añade la primera pasada tras un arranque, las entradas que el router perdió después y la retirada de entradas que ninguna decisión activa quiere. Una decisión que una pasada aplica antes de que la entregue el stream cuenta con su propio origen, una sola vez.
 
 ```text
 # Tasa de baneos por minuto según el origen

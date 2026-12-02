@@ -802,7 +802,7 @@ func TestAddAddress_DuplicateOwnedRefreshed(t *testing.T) {
 	c.SetOwnerPrefix("crowdsec-bouncer")
 
 	mc.pushError(newDuplicateDeviceError())
-	mc.pushReply(reReply(map[string]string{".id": "*AB", "address": "1.2.3.4", "list": "crowdsec", "comment": "crowdsec-bouncer|cscli|old"}))
+	mc.pushReply(reReply(map[string]string{".id": "*AB", "address": "1.2.3.4", "list": "crowdsec", "timeout": "30m", "comment": "crowdsec-bouncer|cscli|old"}))
 	mc.pushReply(emptyReply())
 
 	id, err := c.AddAddress("ip", "crowdsec", "1.2.3.4", "4h", "crowdsec-bouncer|cscli")

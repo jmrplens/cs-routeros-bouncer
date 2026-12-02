@@ -38,6 +38,7 @@ func resetOriginAndDropped() {
 // TestRecordDecision verifies that RecordDecision increments the
 // crowdsec_bouncer_decisions_total counter with the correct labels.
 func TestRecordDecision(t *testing.T) {
+	decisionsTotal.Reset() // a run before, with -count
 	RecordDecision("ban", "ip", "crowdsec")
 	RecordDecision("ban", "ip", "crowdsec")
 
@@ -55,6 +56,7 @@ crowdsec_bouncer_decisions_total{action="ban",origin="crowdsec",proto="ip"} 2
 // TestRecordError verifies that RecordError increments the errors counter
 // with the specified operation label.
 func TestRecordError(t *testing.T) {
+	errorsTotal.Reset()
 	RecordError("add_address")
 	if got := testutil.ToFloat64(errorsTotal.WithLabelValues("add_address")); got != 1 {
 		t.Errorf("expected error count 1, got %v", got)
@@ -182,6 +184,7 @@ func TestObserveOperationDurationSetsLastGauge(t *testing.T) {
 // TestRecordReconciliation verifies that RecordReconciliation adds the
 // correct count to the reconciliation counter.
 func TestRecordReconciliation(t *testing.T) {
+	reconciliationTotal.Reset()
 	RecordReconciliation("added", 5)
 	if got := testutil.ToFloat64(reconciliationTotal.WithLabelValues("added")); got != 5 {
 		t.Errorf("expected 5, got %v", got)
