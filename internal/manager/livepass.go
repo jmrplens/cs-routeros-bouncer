@@ -43,6 +43,10 @@ type liveDuringPass struct {
 	// done: the live path has finished applying it. Until then its outcome,
 	// and whether it counts, is not known.
 	done bool
+	// passDeferred: a pass added the address while the live path was still
+	// applying it, and left the count to it (liveBanCounts). settleLive
+	// counts it if the live path did not.
+	passDeferred bool
 }
 
 // owned reports whether the live path acted on the router for e's address,
@@ -112,6 +116,16 @@ func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
 	case banIgnored, banCached:
 	}
 	return false
+}
+
+// markPassDeferred records that the pass left the count of addr to its live
+// ban d, still being applied.
+func (m *Manager) markPassDeferred(addr string, d *crowdsec.Decision) {
+	m.passMu.Lock()
+	defer m.passMu.Unlock()
+	if e := m.passLive[addr]; e != nil && e.d == d {
+		e.passDeferred = true
+	}
 }
 
 // markDone records that the live path finished applying e.
@@ -201,7 +215,7 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	}
 	for _, e := range live {
 		if e.ban {
-			if !e.settled && m.ban(e.d, !e.counted) == banFailed {
+			if !e.settled && m.settleBan(e) == banFailed {
 				reconcileOwed = true
 			}
 			continue
@@ -210,6 +224,16 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	}
 	m.recountActive(live, desired)
 	return reconcileOwed
+}
+
+// settleBan applies e, a live ban, after the pass, and counts it if the pass
+// left its count to it and nothing has counted it yet.
+func (m *Manager) settleBan(e *liveDuringPass) banOutcome {
+	outcome := m.ban(e.d, !e.counted)
+	if e.passDeferred && !e.counted && outcome != banAdded && outcome != banFailed {
+		metrics.RecordDecision("ban", metricsProtoName(e.d.Proto), e.d.Origin)
+	}
+	return outcome
 }
 
 // recountActive sets the active-decision gauges from what the pass expected
@@ -289,18 +313,19 @@ func aheadOfStream(proto string, decisions []*crowdsec.Decision, toAdd []rosClie
 	return ahead
 }
 
-// liveBanCounts reports whether a live ban for addr, one that came after the
-// journal copy before was taken (now, a later copy, holds a ban record for it
-// that before did not), counts the decision instead of the pass: it counted
-// it, or it is still being applied and will count it if it adds. One that
-// finished without counting, as the pass's adds had cached the address by
-// then, leaves the count to the pass.
+// liveBanCounts reports whether a live ban for addr, one the pass did not
+// plan with as finished (before, the journal copy the pass planned with, had
+// no record for it, another decision, or one still being applied), counts the
+// decision instead of the pass: it counted it, or it is still being applied
+// (the pass then marks it passDeferred). One that finished without counting,
+// as the pass's adds had cached the address by then, leaves the count to the
+// pass.
 func liveBanCounts(before, now map[string]liveDuringPass, addr string) bool {
 	e, ok := now[addr]
 	if !ok || !e.ban {
 		return false
 	}
-	if prev, had := before[addr]; had && prev.d == e.d {
+	if prev, had := before[addr]; had && prev.d == e.d && prev.done {
 		return false
 	}
 	return e.counted || !e.done

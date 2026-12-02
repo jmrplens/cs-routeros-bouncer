@@ -511,8 +511,9 @@ func TestReconcile_StaleLiveBanStillCounted(t *testing.T) {
 }
 
 // TestUnban_AfterFailedExtensionRemoves verifies that an extension whose write
-// failed, maybe after reaching the router, leaves the entry's end unknown: an
-// early unban past its old end still removes it on the router.
+// failed, maybe after reaching the router, lets the entry last until the end
+// the write asked for: an early unban past its old end still removes it on the
+// router.
 func TestUnban_AfterFailedExtensionRemoves(t *testing.T) {
 	for name, extend := range map[string]func(m *Manager, now time.Time){
 		"live": func(m *Manager, _ time.Time) {
@@ -708,13 +709,15 @@ func TestLiveBanCounts(t *testing.T) {
 		before, now map[string]liveDuringPass
 		want        bool
 	}{
-		"no live ban":             {nil, nil, false},
-		"an unban":                {nil, map[string]liveDuringPass{"a": {d: d1}}, false},
-		"planned with":            {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
-		"since, counted":          {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, counted: true, done: true}}, true},
-		"since, still applying":   {nil, map[string]liveDuringPass{"a": {d: d1, ban: true}}, true},
-		"since, done, no count":   {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
-		"replaced since, counted": {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d2, ban: true, counted: true, done: true}}, true},
+		"no live ban":                            {nil, nil, false},
+		"an unban":                               {nil, map[string]liveDuringPass{"a": {d: d1}}, false},
+		"planned with":                           {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
+		"since, counted":                         {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, counted: true, done: true}}, true},
+		"since, still applying":                  {nil, map[string]liveDuringPass{"a": {d: d1, ban: true}}, true},
+		"since, done, no count":                  {nil, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
+		"in flight when planned, counted since":  {map[string]liveDuringPass{"a": {d: d1, ban: true}}, map[string]liveDuringPass{"a": {d: d1, ban: true, counted: true, done: true}}, true},
+		"in flight when planned, done, no count": {map[string]liveDuringPass{"a": {d: d1, ban: true}}, map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, false},
+		"replaced since, counted":                {map[string]liveDuringPass{"a": {d: d1, ban: true, done: true}}, map[string]liveDuringPass{"a": {d: d2, ban: true, counted: true, done: true}}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := liveBanCounts(tc.before, tc.now, "a"); got != tc.want {
@@ -734,5 +737,126 @@ func TestLiveBan_MarksDone(t *testing.T) {
 	e := mgr.liveFor("ip")["10.0.0.1"]
 	if !e.done || e.counted {
 		t.Fatalf("expected done and not counted, got %+v", e)
+	}
+}
+
+// TestBan_AfterFailedExtensionRunsOutAddsAgain verifies that a failed timeout
+// write does not leave later bans for the address to do nothing: once the
+// entry's old end passes, a ban goes to the router.
+func TestBan_AfterFailedExtensionRunsOutAddsAgain(t *testing.T) {
+	for name, extend := range map[string]func(m *Manager, now time.Time){
+		"live": func(m *Manager, _ time.Time) {
+			m.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour}, true)
+		},
+		"pass": func(m *Manager, now time.Time) {
+			m.extendShortEntry("ip", shortEntry{
+				entry: ros.AddressEntry{ID: "*5", Address: "10.0.0.1", Timeout: "1m"},
+				want:  now.Add(24 * time.Hour),
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			mock := &mockROS{updateTimeoutErr: errors.New("i/o timeout"), addAddressID: "*9"}
+			mgr := newTestManager(mock, baseConfig())
+			mgr.clock = func() time.Time { return now }
+			mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(time.Minute))
+			extend(mgr, now)
+
+			now = now.Add(10 * time.Minute)
+			mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 4 * time.Hour}, true)
+
+			if len(mock.addAddressCalls) != 1 {
+				t.Fatalf("expected the ban added, got %+v", mock.addAddressCalls)
+			}
+		})
+	}
+}
+
+// TestBan_RebanAfterRunOutKeepsGauge verifies that a ban putting back an entry
+// that ran out does not count the address active again: its old decision's
+// expiry, which would take it off, never comes, as the new one outlasts it.
+func TestBan_RebanAfterRunOutKeepsGauge(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{addAddressID: "*8"}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(-10*time.Second))
+	before := gaugeValue(t, "ipv4")
+
+	if got := mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour}, true); got != banAdded {
+		t.Fatalf("expected the ban added, got %v", got)
+	}
+	if got := gaugeValue(t, "ipv4"); got != before {
+		t.Fatalf("expected the gauge to stay at %v, got %v", before, got)
+	}
+}
+
+// TestReconcile_LiveBanInFlightAtPlanCountsOnce covers a live ban already
+// being applied when the pass copied the journal: it adds and counts during
+// the pass's adds, and the pass does not count it again.
+func TestReconcile_LiveBanInFlightAtPlanCountsOnce(t *testing.T) {
+	mock := &mockROS{bulkAddCount: 1, addAddressID: "*3"}
+	h := &bulkHookROS{mockROS: mock}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.ros = h
+	origin := "insight-inflight"
+	d := &crowdsec.Decision{ID: 7, Proto: "ip", Value: "10.0.0.9", Duration: time.Hour, Origin: origin}
+	mgr.noteStreamed(&crowdsec.Decision{ID: 9})
+	mgr.beginPass()
+	streamed := *d
+	e := mgr.noteLive(&streamed, true)
+	h.before = func() {
+		if mgr.ban(&streamed, true) == banAdded {
+			mgr.markCounted(e)
+		}
+		mgr.markDone(e)
+	}
+	total := func() float64 {
+		return decisionCount(t, "ban", "ipv4", origin) + decisionCount(t, "ban", "ipv4", "reconcile")
+	}
+	before := total()
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{d}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.settleLive()
+
+	if got := total() - before; got != 1 {
+		t.Fatalf("expected the decision counted once, got %v", got)
+	}
+}
+
+// TestReconcile_DeferredLiveBanCountedBySettle covers a live ban the pass left
+// its count to while it was being applied, which then found the address
+// cached by the pass's adds and counted nothing: settleLive counts it.
+func TestReconcile_DeferredLiveBanCountedBySettle(t *testing.T) {
+	mock := &mockROS{bulkAddCount: 1}
+	h := &bulkHookROS{mockROS: mock}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.ros = h
+	origin := "insight-deferred"
+	d := &crowdsec.Decision{ID: 7, Proto: "ip", Value: "10.0.0.9", Duration: time.Hour, Origin: origin}
+	mgr.noteStreamed(&crowdsec.Decision{ID: 9})
+	mgr.beginPass()
+	streamed := *d
+	var e *liveDuringPass
+	h.before = func() { e = mgr.noteLive(&streamed, true) }
+	total := func() float64 {
+		return decisionCount(t, "ban", "ipv4", origin) + decisionCount(t, "ban", "ipv4", "reconcile")
+	}
+	before := total()
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{d}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.ban(&streamed, true); got != banCached {
+		t.Fatalf("expected the live ban to find the address cached, got %v", got)
+	}
+	mgr.markDone(e)
+	mgr.settleLive()
+
+	if got := total() - before; got != 1 {
+		t.Fatalf("expected the decision counted once, got %v", got)
 	}
 }
