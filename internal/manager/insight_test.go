@@ -860,3 +860,160 @@ func TestReconcile_DeferredLiveBanCountedBySettle(t *testing.T) {
 		t.Fatalf("expected the decision counted once, got %v", got)
 	}
 }
+
+// originGauge reads crowdsec_bouncer_active_decisions_by_origin for origin.
+func originGauge(t *testing.T, origin string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != "crowdsec_bouncer_active_decisions_by_origin" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "origin" && l.GetValue() == origin {
+					return m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// TestBan_LongerDecisionMovesOrigin verifies that a longer decision from
+// another origin, which extends the entry or puts back one that ran out, moves
+// the address's per-origin count to its origin, and its unban takes it off
+// there: the first decision's expiry never comes.
+func TestBan_LongerDecisionMovesOrigin(t *testing.T) {
+	for name, later := range map[string]time.Duration{"extends": time.Second, "puts back": 2 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+			mock := &mockROS{addAddressID: "*8"}
+			mgr := newTestManager(mock, baseConfig())
+			mgr.clock = func() time.Time { return now }
+			a, b := "insight-move-a-"+name, "insight-move-b-"+name
+
+			mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a}, true)
+			now = now.Add(later)
+			mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour, Origin: b}, true)
+			if ga, gb := originGauge(t, a), originGauge(t, b); ga != 0 || gb != 1 {
+				t.Fatalf("expected the count moved to %s, got %s=%v %s=%v", b, a, ga, b, gb)
+			}
+			mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: b}, true)
+			if gb := originGauge(t, b); gb != 0 {
+				t.Fatalf("expected the unban to take it off %s, got %v", b, gb)
+			}
+		})
+	}
+}
+
+// TestUnban_ScriptAddedGoneCounts verifies that an unban whose entry a bulk
+// script added (cached without an id) and which the lookup no longer finds is
+// counted and taken off the gauge, like a removal by id that finds it gone; an
+// address only uncertain, whose add was never counted, is not.
+func TestUnban_ScriptAddedGoneCounts(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{findAddressErr: ros.ErrNotFound}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	origin := "insight-script-gone"
+	mgr.cacheAddressUntil("10.0.0.1", "", now.Add(time.Minute))
+	mgr.markUncertain("ip", []ros.BulkEntry{{Address: "10.0.0.2"}})
+	before := decisionCount(t, "unban", "ipv4", origin)
+
+	if !mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: origin}, true) {
+		t.Fatal("expected the cached address's unban finished")
+	}
+	if mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.2", Origin: origin}, true) {
+		t.Fatal("expected the uncertain address's unban not finished")
+	}
+	if got := decisionCount(t, "unban", "ipv4", origin) - before; got != 1 {
+		t.Fatalf("expected one unban counted, got %v", got)
+	}
+	if _, known := mgr.knownAddress("10.0.0.2"); known {
+		t.Fatal("expected the uncertain address forgotten")
+	}
+}
+
+// TestNoteLive_ReplacedDeferredBanCounts verifies that a live ban the pass
+// left its count to, replaced in the journal by a later live decision before
+// settleLive, is counted then.
+func TestNoteLive_ReplacedDeferredBanCounts(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	origin := "insight-replaced"
+	d := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: origin}
+	mgr.beginPass()
+	e := mgr.noteLive(d, true)
+	mgr.markPassDeferred("10.0.0.1", d)
+	mgr.markDone(e)
+	before := decisionCount(t, "ban", "ipv4", origin)
+
+	mgr.noteLive(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: origin}, false)
+
+	if got := decisionCount(t, "ban", "ipv4", origin) - before; got != 1 {
+		t.Fatalf("expected the replaced ban counted, got %v", got)
+	}
+}
+
+// TestSettleLive_DeferredLeftAloneCounts verifies that a deferred live ban the
+// live path settled for good (left alone) is counted by settleLive: the pass
+// added its address.
+func TestSettleLive_DeferredLeftAloneCounts(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	origin := "insight-settled"
+	d := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: origin}
+	mgr.beginPass()
+	e := mgr.noteLive(d, true)
+	mgr.markPassDeferred("10.0.0.1", d)
+	mgr.markSettled(e)
+	mgr.markDone(e)
+	before := decisionCount(t, "ban", "ipv4", origin)
+
+	mgr.settleLive()
+
+	if got := decisionCount(t, "ban", "ipv4", origin) - before; got != 1 {
+		t.Fatalf("expected the settled ban counted, got %v", got)
+	}
+}
+
+// TestUnban_TakesOffCountedOrigin verifies that an unban takes the address off
+// the origin it counts under, whatever the unban's own origin.
+func TestUnban_TakesOffCountedOrigin(t *testing.T) {
+	mgr := newTestManager(&mockROS{addAddressID: "*8"}, baseConfig())
+	a := "insight-counted-a"
+	mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a}, true)
+	mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: "insight-counted-other"}, true)
+	if ga := originGauge(t, a); ga != 0 {
+		t.Fatalf("expected the unban to take it off %s, got %v", a, ga)
+	}
+}
+
+// TestReconcile_NotesOriginsForLaterMoves verifies that a pass records the
+// origin it counts each address under, so a longer live decision from another
+// origin moves the count from it.
+func TestReconcile_NotesOriginsForLaterMoves(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "59m", Comment: "crowdsec-bouncer|a"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+	a, b := "insight-noted-a", "insight-noted-b"
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if ga := originGauge(t, a); ga != 1 {
+		t.Fatalf("expected the pass to count it under %s, got %v", a, ga)
+	}
+
+	mgr.ban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour, Origin: b}, true)
+
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 0 || gb != 1 {
+		t.Fatalf("expected the count moved to %s, got %s=%v %s=%v", b, a, ga, b, gb)
+	}
+}

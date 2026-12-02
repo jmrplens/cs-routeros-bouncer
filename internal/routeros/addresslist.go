@@ -202,7 +202,7 @@ func (c *Client) refreshDuplicate(path, list, addr string, e *BulkEntry, found m
 	case !OwnedComment(existing.Comment, c.ownerPrefix):
 		return fmt.Errorf("add address %s to %s: %w", addr, list, ErrForeignEntry)
 	}
-	if attrs := duplicateAddressUpdateAttrs(e.Timeout, e.Comment); len(attrs) > 0 {
+	if attrs := duplicateAddressUpdateAttrs(e.Timeout, existing.Timeout, e.Comment); len(attrs) > 0 {
 		if err := c.Set(path, existing.ID, attrs); err != nil {
 			return fmt.Errorf("add address %s to %s: duplicate entry and update failed: %w", addr, list, err)
 		}
@@ -223,13 +223,13 @@ func (c *Client) findAddresses(proto, list string, addrs []string) (map[string]A
 		// OR the address conditions together, then AND the result with the list.
 		query = append(query, "?#"+strings.Repeat("|", len(addrs)-1)+"&")
 	}
-	results, err := c.Print(addressListPath(proto), query, []string{".id", "address", "comment"})
+	results, err := c.Print(addressListPath(proto), query, []string{".id", "address", "timeout", "comment"})
 	if err != nil {
 		return nil, fmt.Errorf("find %d addresses in %s: %w", len(addrs), list, err)
 	}
 	found := make(map[string]AddressEntry, len(results))
 	for _, r := range results {
-		found[r["address"]] = AddressEntry{ID: r[".id"], Address: r["address"], List: list, Comment: r["comment"]}
+		found[r["address"]] = AddressEntry{ID: r[".id"], Address: r["address"], List: list, Timeout: r["timeout"], Comment: r["comment"]}
 	}
 	return found, nil
 }
@@ -258,7 +258,7 @@ func (c *Client) updateDuplicateAddress(path, proto, list, address, timeout, com
 		return "", fmt.Errorf("add address %s to %s: %w", address, list, ErrForeignEntry)
 	}
 
-	updateAttrs := duplicateAddressUpdateAttrs(timeout, comment)
+	updateAttrs := duplicateAddressUpdateAttrs(timeout, existing.Timeout, comment)
 	if len(updateAttrs) == 0 {
 		log.Debug().Str("address", address).Str("list", list).Msg("address already exists, no update needed")
 		return existing.ID, nil
@@ -271,11 +271,18 @@ func (c *Client) updateDuplicateAddress(path, proto, list, address, timeout, com
 	return existing.ID, nil
 }
 
-// duplicateAddressUpdateAttrs builds the non-empty fields used to refresh duplicates.
-func duplicateAddressUpdateAttrs(timeout, comment string) map[string]string {
+// duplicateAddressUpdateAttrs builds the fields used to refresh a duplicate
+// whose entry has existingTimeout left. No timeout asks for an entry without
+// one, which RouterOS cannot make of an entry with one ("invalid time value"
+// for none-dynamic and none-static on 7.24.4): it gets MaxTimeout instead,
+// as a pass gives an entry a decision without a duration holds.
+func duplicateAddressUpdateAttrs(timeout, existingTimeout, comment string) map[string]string {
 	updateAttrs := make(map[string]string)
-	if timeout != "" {
+	switch {
+	case timeout != "":
 		updateAttrs["timeout"] = timeout
+	case existingTimeout != "":
+		updateAttrs["timeout"] = DurationToMikroTik(MaxTimeout)
 	}
 	if comment != "" {
 		updateAttrs["comment"] = comment

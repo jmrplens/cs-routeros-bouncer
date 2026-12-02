@@ -35,7 +35,7 @@ crowdsec_bouncer_active_decisions{proto="ipv6"}
 <Badge text="Gauge" variant="note" />
 <Badge text="Etiquetas: origin" variant="default" />
 
-Decisiones activas desglosadas por su fuente. Se incrementa y decrementa en tiempo real durante el streaming, y la reescribe cada pasada de reconciliación que lee todas las listas: un origen al que no le quedan decisiones baja a 0.
+Decisiones activas desglosadas por su fuente. Una dirección cuenta en el origen de la decisión más larga que tiene, y pasa a otro cuando llega una más larga de ese otro origen. Se incrementa y decrementa en tiempo real durante el streaming, y la reescribe cada pasada de reconciliación que lee todas las listas: un origen al que no le quedan decisiones baja a 0.
 
 | Etiqueta | Valores                                           | Descripción                                                                                                                                                                                                                                                          |
 | -------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

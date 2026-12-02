@@ -75,8 +75,13 @@ func (m *Manager) noteLive(d *crowdsec.Decision, ban bool) *liveDuringPass {
 	if m.passLive == nil {
 		return nil
 	}
+	key := rosClient.NormalizeAddress(d.Value, d.Proto)
+	if prev := m.passLive[key]; prev != nil {
+		// The decision loop applies one decision at a time: prev is done.
+		recordDeferred(prev)
+	}
 	e := &liveDuringPass{d: d, ban: ban}
-	m.passLive[rosClient.NormalizeAddress(d.Value, d.Proto)] = e
+	m.passLive[key] = e
 	return e
 }
 
@@ -215,8 +220,15 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	}
 	for _, e := range live {
 		if e.ban {
-			if !e.settled && m.settleBan(e) == banFailed {
+			outcome := banLeftAlone
+			if !e.settled {
+				outcome = m.ban(e.d, !e.counted)
+			}
+			if outcome == banFailed {
 				reconcileOwed = true
+			}
+			if outcome != banAdded {
+				recordDeferred(e)
 			}
 			continue
 		}
@@ -226,14 +238,15 @@ func (m *Manager) settleLive() (reconcileOwed bool) {
 	return reconcileOwed
 }
 
-// settleBan applies e, a live ban, after the pass, and counts it if the pass
-// left its count to it and nothing has counted it yet.
-func (m *Manager) settleBan(e *liveDuringPass) banOutcome {
-	outcome := m.ban(e.d, !e.counted)
-	if e.passDeferred && !e.counted && outcome != banAdded && outcome != banFailed {
+// recordDeferred counts e, a finished live ban the pass left its count to,
+// if nothing counted it: the pass added its address, so it took effect. It
+// runs when settleLive is done with e, unless settleLive's own ban added and
+// counted it, or when a later live decision replaces e in the journal.
+func recordDeferred(e *liveDuringPass) {
+	if e.ban && e.passDeferred && !e.counted {
+		e.counted = true
 		metrics.RecordDecision("ban", metricsProtoName(e.d.Proto), e.d.Origin)
 	}
-	return outcome
 }
 
 // recountActive sets the active-decision gauges from what the pass expected
