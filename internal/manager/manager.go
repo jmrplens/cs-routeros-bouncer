@@ -2460,11 +2460,15 @@ func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry,
 		// one): the later end, and the id, stand, so the cached end stays an
 		// upper bound on the router's (ranOut).
 		end := entryEnd(now, entry.Timeout)
-		lastsForIt := true
+		// An entry that kept a longer timeout lasts for another decision.
+		lastsForIt, keptKnown := !entry.Kept, false
 		if known, had := m.addressEnds[addr]; had && (known.IsZero() || known.After(end)) {
-			end, lastsForIt = known, false
+			end, lastsForIt, keptKnown = known, false, true
 		}
-		if cachedID := m.addressCache[addr]; entry.ID == "" && cachedID != "" {
+		// The cached id is the same entry only while its end stands: an
+		// entry the live ban added that ran out before the pass's add is
+		// gone, and an unban by its id would leave the pass's entry.
+		if cachedID := m.addressCache[addr]; entry.ID == "" && keptKnown {
 			entry.ID = cachedID
 		}
 		m.addressCache[addr] = entry.ID

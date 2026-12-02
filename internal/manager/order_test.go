@@ -122,3 +122,80 @@ func TestReconcile_LiveBanDuringAddKeepsItsLongerEnd(t *testing.T) {
 		t.Fatal("the unban made no router call: the 4h entry stays")
 	}
 }
+
+// keptBulkROS reports every entry of a bulk add as a duplicate that kept a
+// longer timeout, after running before.
+type keptBulkROS struct {
+	*mockROS
+	before func()
+	left   string
+}
+
+func (k *keptBulkROS) BulkAddAddresses(ctx context.Context, proto, list string, entries []ros.BulkEntry) (int, []ros.BulkEntry, error) {
+	if k.before != nil {
+		k.before()
+	}
+	n, failed, err := k.mockROS.BulkAddAddresses(ctx, proto, list, entries)
+	for i := range entries {
+		entries[i].Kept, entries[i].Timeout = true, k.left
+	}
+	return n, failed, err
+}
+
+// TestReconcile_KeptEntryKeepsTheLiveOrigin verifies that an entry the pass
+// found kept with a longer timeout, for a live ban, stays under the live
+// ban's origin: it does not last for the pass's shorter decision.
+func TestReconcile_KeptEntryKeepsTheLiveOrigin(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{bulkAddCount: 1, addAddressID: "*7"}
+	k := &keptBulkROS{mockROS: mock, left: "3h59m59s"}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.ros = k
+	mgr.clock = func() time.Time { return now }
+	a, b := "insight-kept-a", "insight-kept-b"
+	short := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 10 * time.Minute, Origin: a}
+	long := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 4 * time.Hour, Origin: b}
+	mgr.beginPass()
+	k.before = func() {
+		mgr.liveBan(long)
+		// The router reports what is left when the pass looks, in whole
+		// seconds: counted from later, it can end after the live ban's end.
+		now = now.Add(2 * time.Second)
+	}
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{short}); err != nil {
+		t.Fatal(err)
+	}
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 0 || gb != 1 {
+		t.Fatalf("expected the address under %s during the pass, got %s=%v %s=%v", b, a, ga, b, gb)
+	}
+	mgr.settleLive()
+}
+
+// TestReconcile_GoneLiveEntryIDNotKept verifies that a pass's add, reported
+// without an id, does not take the id of an entry a live ban added during
+// the bulk add and that ran out before the pass reached the address: an
+// unban by that id would find nothing and leave the pass's entry.
+func TestReconcile_GoneLiveEntryIDNotKept(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{bulkAddCount: 1, addAddressID: "*7"}
+	h := &bulkHookROS{mockROS: mock}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.ros = h
+	mgr.clock = func() time.Time { return now }
+	pass := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 4 * time.Hour, Origin: "insight-goneid"}
+	mgr.beginPass()
+	h.before = func() {
+		mgr.liveBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Minute, Origin: "insight-goneid"})
+		now = now.Add(2 * time.Minute)
+	}
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{pass}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.settleLive()
+	mgr.cacheMu.Lock()
+	id := mgr.addressCache["10.0.0.1"]
+	mgr.cacheMu.Unlock()
+	if id == "*7" {
+		t.Fatal("the pass's entry took the id of the live entry that ran out")
+	}
+}
