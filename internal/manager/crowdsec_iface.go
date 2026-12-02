@@ -18,7 +18,9 @@ type CrowdSecStream interface {
 	Init() error
 
 	// Run starts the decision stream. It sends new bans to banCh and
-	// deleted decisions to deleteCh. It blocks until ctx is canceled.
+	// deleted decisions, marked Deleted, to deleteCh, in the order the Local
+	// API gave them: one channel for both keeps that order. It blocks until
+	// ctx is canceled.
 	Run(ctx context.Context, banCh, deleteCh chan<- *crowdsec.Decision) error
 
 	// Synced is closed once the first LAPI answer, empty or not, has been

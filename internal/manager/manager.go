@@ -323,8 +323,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.startLAPIMetrics(ctx)
 	m.startRouterOSMetrics(ctx)
 
-	banCh, deleteCh, errCh := m.startCrowdSecStream(ctx)
-	initialBans, initialDeletes, err := m.collectInitialDecisions(ctx, banCh, deleteCh, errCh, m.stream.Synced())
+	decisions, errCh := m.startCrowdSecStream(ctx)
+	initialBans, initialDeletes, err := m.collectInitialDecisions(ctx, decisions, nil, errCh, m.stream.Synced())
 	if err != nil {
 		return err
 	}
@@ -366,7 +366,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	l.start(ctx, passFirst)
 	m.logger.Info().Msg("first reconciliation started, live decisions are applied meanwhile")
-	return l.run(ctx, banCh, deleteCh, errCh, rebootC)
+	return l.run(ctx, decisions, nil, errCh, rebootC)
 }
 
 // configureConnectionPool creates the optional RouterOS connection pool used by
@@ -515,16 +515,20 @@ func (m *Manager) startRouterOSMetrics(ctx context.Context) {
 }
 
 // startCrowdSecStream starts the CrowdSec stream and returns decision/error channels.
-func (m *Manager) startCrowdSecStream(ctx context.Context) (banCh, deleteCh chan *crowdsec.Decision, errCh chan error) {
-	banCh = make(chan *crowdsec.Decision, channelBuffer)
-	deleteCh = make(chan *crowdsec.Decision, channelBuffer)
+// Bans and deletions share one channel, deletions marked Deleted, so the
+// decision loop applies them in the stream's order: with a channel each, a
+// select that picked a pull's ban before an earlier pull's deletion of the
+// same address, still queued while the loop worked through a large batch,
+// removed the entry the ban had just added.
+func (m *Manager) startCrowdSecStream(ctx context.Context) (decisions chan *crowdsec.Decision, errCh chan error) {
+	decisions = make(chan *crowdsec.Decision, 2*channelBuffer)
 	errCh = make(chan error, 1)
 	go func() {
-		if streamErr := m.stream.Run(ctx, banCh, deleteCh); streamErr != nil {
+		if streamErr := m.stream.Run(ctx, decisions, decisions); streamErr != nil {
 			errCh <- streamErr
 		}
 	}()
-	return banCh, deleteCh, errCh
+	return decisions, errCh
 }
 
 // collectInitialDecisions drains the startup decision burst before reconciliation.
@@ -538,7 +542,7 @@ func (m *Manager) startCrowdSecStream(ctx context.Context) (banCh, deleteCh chan
 func (m *Manager) collectInitialDecisions(ctx context.Context, banCh, deleteCh <-chan *crowdsec.Decision, errCh <-chan error, synced <-chan struct{}) ([]*crowdsec.Decision, map[string]struct{}, error) {
 	m.logger.Info().Msg("bouncer started, collecting initial decisions for reconciliation")
 	start := time.Now()
-	burst := initialBurst{deletes: make(map[string]struct{})}
+	burst := initialBurst{deleted: make(map[string]int)}
 	idleTimeout := time.NewTimer(initialDecisionCollectionTimeout)
 	defer idleTimeout.Stop()
 	// waitingSynced is non-nil only while waiting for a late first answer, so
@@ -562,7 +566,7 @@ func (m *Manager) collectInitialDecisions(ctx context.Context, banCh, deleteCh <
 		case streamErr := <-errCh:
 			return nil, nil, fmt.Errorf("CrowdSec stream error: %w", streamErr)
 		case d := <-banCh:
-			burst.ban(d)
+			burst.add(d)
 			resetIdleTimer()
 		case d := <-deleteCh:
 			burst.unban(d)
@@ -572,7 +576,8 @@ func (m *Manager) collectInitialDecisions(ctx context.Context, banCh, deleteCh <
 				// The stream closes synced after queueing the whole answer, so
 				// whatever the timer won the race against is still buffered.
 				burst.drain(banCh, deleteCh)
-				return burst.bans, burst.deletes, nil
+				bans, deletes := burst.result()
+				return bans, deletes, nil
 			}
 			m.logger.Warn().
 				Dur("waited", time.Since(start)).
@@ -587,20 +592,57 @@ func (m *Manager) collectInitialDecisions(ctx context.Context, banCh, deleteCh <
 	}
 }
 
-// initialBurst accumulates the startup decisions.
+// initialBurst accumulates the startup decisions in the order they came.
 type initialBurst struct {
 	bans    []*crowdsec.Decision
-	deletes map[string]struct{}
+	banAt   []int          // each ban's position
+	deleted map[string]int // each address's last deletion's position
+	at      int
+}
+
+// add takes d from the channel bans share with deletions: a deletion is
+// marked Deleted.
+func (b *initialBurst) add(d *crowdsec.Decision) {
+	if d != nil && d.Deleted {
+		b.unban(d)
+		return
+	}
+	b.ban(d)
 }
 
 func (b *initialBurst) ban(d *crowdsec.Decision) {
+	b.at++
 	b.bans = append(b.bans, d)
+	b.banAt = append(b.banAt, b.at)
 }
 
 func (b *initialBurst) unban(d *crowdsec.Decision) {
 	if d != nil {
-		b.deletes[rosClient.NormalizeAddress(d.Value, d.Proto)] = struct{}{}
+		b.at++
+		b.deleted[rosClient.NormalizeAddress(d.Value, d.Proto)] = b.at
 	}
+}
+
+// result returns the bans no later deletion of their address cancels, and
+// the addresses whose last word was a deletion: a ban after a deletion
+// stands.
+func (b *initialBurst) result() (bans []*crowdsec.Decision, deletes map[string]struct{}) {
+	bans = make([]*crowdsec.Decision, 0, len(b.bans))
+	banned := make(map[string]struct{})
+	for i, d := range b.bans {
+		addr := rosClient.NormalizeAddress(d.Value, d.Proto)
+		if at, deleted := b.deleted[addr]; !deleted || b.banAt[i] > at {
+			bans = append(bans, d)
+			banned[addr] = struct{}{}
+		}
+	}
+	deletes = make(map[string]struct{}, len(b.deleted))
+	for addr := range b.deleted {
+		if _, ok := banned[addr]; !ok {
+			deletes[addr] = struct{}{}
+		}
+	}
+	return bans, deletes
 }
 
 // drain takes whatever is already queued on either channel, without waiting.
@@ -608,7 +650,7 @@ func (b *initialBurst) drain(banCh, deleteCh <-chan *crowdsec.Decision) {
 	for {
 		select {
 		case d := <-banCh:
-			b.ban(d)
+			b.add(d)
 		case d := <-deleteCh:
 			b.unban(d)
 		default:
@@ -1940,7 +1982,7 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, snapshotAt, listedAt))
 	// The journal as it is now: a live decision noted since the pass planned
 	// has recorded its own origin, and recountActive fills in any it left.
-	m.noteOrigins(diff.shouldExist, m.liveFor(proto), nil)
+	m.noteOrigins(diff.shouldExist, m.liveFor(proto))
 	m.recordReconciliationMetrics(metricsProto, len(diff.shouldExist), added, removed)
 
 	event := m.logger.Info().
@@ -2318,9 +2360,7 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 		m.logger.Warn().Err(addErr).Str("proto", proto).Str("list", listName).Int("unconfirmed", len(failed)).Msg("some addresses failed to add during reconciliation")
 	}
 	confirmed := confirmedEntries(toAdd, failed)
-	m.addEntriesToCache(proto, confirmed)
-	// The entries now last for the decisions the pass added them for.
-	m.noteOrigins(why.shouldExist, nil, confirmed)
+	m.addEntriesToCache(proto, confirmed, why.shouldExist)
 	m.markUncertain(proto, failed)
 	liveNow := m.liveFor(proto)
 	var changes changeLog
@@ -2403,8 +2443,10 @@ func (m *Manager) bulkAddMethod() string {
 	return config.BulkAddScript
 }
 
-// addEntriesToCache records newly added address-list entries in the fast-path cache.
-func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry) {
+// addEntriesToCache records newly added address-list entries in the fast-path
+// cache, and, for an entry that lasts for the decision of decisions it was
+// added for, that decision's origin.
+func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry, decisions map[string]*crowdsec.Decision) {
 	now := m.now()
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -2413,8 +2455,25 @@ func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry)
 		// The per-entry adds of "api" set ID. The bulk script reports a count,
 		// not per-entry ids, so its keys carry none until the next reconcile
 		// pass fills them in; an empty id means an unban looks it up.
+		// A live ban may have added the address during the bulk add, and
+		// lengthened the entry the pass added (a refresh never shortens
+		// one): the later end, and the id, stand, so the cached end stays an
+		// upper bound on the router's (ranOut).
+		end := entryEnd(now, entry.Timeout)
+		lastsForIt := true
+		if known, had := m.addressEnds[addr]; had && (known.IsZero() || known.After(end)) {
+			end, lastsForIt = known, false
+		}
+		if cachedID := m.addressCache[addr]; entry.ID == "" && cachedID != "" {
+			entry.ID = cachedID
+		}
 		m.addressCache[addr] = entry.ID
-		m.setEndLocked(addr, entryEnd(now, entry.Timeout))
+		m.setEndLocked(addr, end)
+		// An entry kept or lengthened by a live ban lasts for that ban, whose
+		// origin it took (countUnder).
+		if d := decisions[addr]; d != nil && lastsForIt {
+			m.setOriginLocked(addr, d.Origin)
+		}
 	}
 }
 
@@ -2463,14 +2522,6 @@ func (m *Manager) dropEndLocked(addr string) {
 	m.dropOriginLocked(addr)
 }
 
-// ipProto returns the RouterOS protocol of addr: "ipv6" for an IPv6 address.
-func ipProto(addr string) string {
-	if strings.Contains(addr, ":") {
-		return "ipv6"
-	}
-	return "ip"
-}
-
 // countIfLastsAsLong moves addr to d's origin when its entry, which needs no
 // longer timeout for d, ends within extendSlack of d: the entry lasts for d as
 // much as for the decision it was written for, which may be gone with no
@@ -2511,33 +2562,17 @@ func (m *Manager) countUnder(addr, origin string) {
 	m.setOriginLocked(addr, origin)
 }
 
-// noteOrigins records, for each address of shouldExist the cache holds (of
-// only, when given: the entries the pass added), the origin of the decision
-// the pass expects for it, but for the addresses with a decision in live,
-// which recorded their own (countUnder) and which recountActive completes
-// after the pass.
-func (m *Manager) noteOrigins(shouldExist map[string]*crowdsec.Decision, live map[string]liveDuringPass, only []rosClient.BulkEntry) {
+// noteOrigins records, for each address of shouldExist the cache holds, the
+// origin of the decision the pass expects for it, but for the addresses with
+// a decision in live, which recorded their own (countUnder) and which
+// recountActive completes after the pass.
+func (m *Manager) noteOrigins(shouldExist map[string]*crowdsec.Decision, live map[string]liveDuringPass) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
-	set := func(addr string) {
-		if d := shouldExist[addr]; d != nil {
-			if _, noted := live[addr]; !noted {
-				m.setOriginLocked(addr, d.Origin)
-			}
+	for addr, d := range shouldExist {
+		if _, noted := live[addr]; !noted {
+			m.setOriginLocked(addr, d.Origin)
 		}
-	}
-	if only != nil {
-		for _, e := range only {
-			// An entry that kept a longer timeout lasts for another
-			// decision, which recorded its own origin.
-			if !e.Kept {
-				set(rosClient.NormalizeAddress(e.Address, ipProto(e.Address)))
-			}
-		}
-		return
-	}
-	for addr := range shouldExist {
-		set(addr)
 	}
 }
 

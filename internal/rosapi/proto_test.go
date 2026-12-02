@@ -25,6 +25,11 @@ func TestRandomData(t *testing.T) {
 		randomBytes := make([]byte, 1024)
 		_, err := rand.Read(randomBytes)
 		require.NoError(t, err, "read random bytes error")
+		// A word starting with '=' or '.' parses as an attribute or a tag,
+		// which a login accepts: one run in about 128 passed no garbage.
+		if randomBytes[0] == '=' || randomBytes[0] == '.' {
+			randomBytes[0] = 'x'
+		}
 
 		s.readSentence(t, "/login @ [{`name` `userTest`} {`password` `passTest`}]")
 		s.writeSentence(t, "!done", string(randomBytes))

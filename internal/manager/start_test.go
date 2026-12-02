@@ -738,11 +738,12 @@ func TestStart_DeleteChDrainFiltersDuringCollect(t *testing.T) {
 	cfg := baseConfig()
 	cfg.Firewall.IPv6.Enabled = false
 	mgr := newTestManager(mock, cfg)
-	banCh := make(chan *crowdsec.Decision, 2)
-	deleteCh := make(chan *crowdsec.Decision, 1)
+	// One channel, as startCrowdSecStream gives: the deletion is marked.
+	banCh := make(chan *crowdsec.Decision, 3)
+	var deleteCh chan *crowdsec.Decision
 	errCh := make(chan error, 1)
 	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban"}
-	deleteCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban"}
+	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.99", Origin: "cscli", Type: "ban", Deleted: true}
 	banCh <- &crowdsec.Decision{Proto: "ip", Value: "10.0.0.100", Origin: "cscli", Type: "ban"}
 
 	initialBans, initialDeletes, err := mgr.collectInitialDecisions(context.Background(), banCh, deleteCh, errCh, (&mockStream{}).Synced())
@@ -3430,7 +3431,7 @@ func TestBulkAddMethod(t *testing.T) {
 // per-entry path reported, so a live unban removes them without a lookup.
 func TestAddEntriesToCacheKeepsIDs(t *testing.T) {
 	mgr := newTestManager(&mockROS{}, baseConfig())
-	mgr.addEntriesToCache("ip", []ros.BulkEntry{{Address: "1.1.1.1", ID: "*A1"}, {Address: "2.2.2.2"}})
+	mgr.addEntriesToCache("ip", []ros.BulkEntry{{Address: "1.1.1.1", ID: "*A1"}, {Address: "2.2.2.2"}}, nil)
 	if got := mgr.addressCache["1.1.1.1"]; got != "*A1" {
 		t.Fatalf("expected the cached id *A1, got %q", got)
 	}

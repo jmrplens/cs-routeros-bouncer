@@ -36,6 +36,9 @@ type Decision struct {
 	Scenario string
 	Type     string // "ban", etc.
 	IsRange  bool   // true if CIDR range
+	// Deleted marks a decision the stream forwards as deleted. A consumer
+	// that passes Run one channel for both gets them in the stream's order.
+	Deleted bool
 }
 
 // Stream wraps the CrowdSec StreamBouncer for decision streaming.
@@ -274,6 +277,7 @@ func (s *Stream) forwardBatch(
 	ch chan<- *Decision,
 ) bool {
 	for _, parsed := range parseDecisionBatch(decisions, isBan, s.enforcedTypes) {
+		parsed.Deleted = !isBan
 		if isBan {
 			s.logger.Debug().
 				Str("value", parsed.Value).

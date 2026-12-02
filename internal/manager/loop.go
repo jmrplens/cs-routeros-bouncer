@@ -66,7 +66,10 @@ func (l *decisionLoop) run(ctx context.Context, banCh, deleteCh <-chan *crowdsec
 			return fmt.Errorf("CrowdSec stream error: %w", streamErr)
 
 		case d := <-banCh:
-			if m.liveBan(d) {
+			// The channel bans share with deletions (startCrowdSecStream).
+			if d.Deleted {
+				m.liveUnban(d)
+			} else if m.liveBan(d) {
 				l.reconcileSoon()
 			}
 
