@@ -47,6 +47,9 @@ type liveDuringPass struct {
 	// applying it, and left the count to it (liveBanCounts). settleLive
 	// counts it if the live path did not.
 	passDeferred bool
+	// self is the journal's record, for a copy (liveFor) to reach it after a
+	// later decision has replaced it in the journal.
+	self *liveDuringPass
 }
 
 // owned reports whether the live path acted on the router for e's address,
@@ -81,6 +84,7 @@ func (m *Manager) noteLive(d *crowdsec.Decision, ban bool) *liveDuringPass {
 		recordDeferred(prev)
 	}
 	e := &liveDuringPass{d: d, ban: ban}
+	e.self = e
 	m.passLive[key] = e
 	return e
 }
@@ -123,13 +127,20 @@ func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
 	return false
 }
 
-// markPassDeferred records that the pass left the count of addr to its live
-// ban d, still being applied.
-func (m *Manager) markPassDeferred(addr string, d *crowdsec.Decision) {
+// markPassDeferred records that the pass left its count to rec, a live ban
+// still being applied when the pass looked. If a later decision has replaced
+// rec in the journal since, rec is done, as the decision loop applies one
+// decision at a time, and settleLive will not see it: it is counted now if
+// nothing counted it.
+func (m *Manager) markPassDeferred(rec *liveDuringPass) {
+	if rec == nil {
+		return
+	}
 	m.passMu.Lock()
 	defer m.passMu.Unlock()
-	if e := m.passLive[addr]; e != nil && e.d == d {
-		e.passDeferred = true
+	rec.passDeferred = true
+	if rec.done && m.passLive[rosClient.NormalizeAddress(rec.d.Value, rec.d.Proto)] != rec {
+		recordDeferred(rec)
 	}
 }
 
@@ -251,32 +262,35 @@ func recordDeferred(e *liveDuringPass) {
 
 // recountActive sets the active-decision gauges from what the pass expected
 // for each protocol it read and the last word of each live decision: what the
-// gauges would show had the decisions waited for the pass to end. Like
-// reconcileAddresses, it replaces the per-origin gauge only when the pass read
+// gauges would show had the decisions waited for the pass to end. An address
+// counts under its longest decision, as in the pass's plan (leaveToLive), and
+// the cache records that origin for it (noteOrigins). Like
+// reconcileAddresses, it sets the per-origin gauge only when the pass read
 // every list.
 func (m *Manager) recountActive(live map[string]*liveDuringPass, desired map[string]map[string]*crowdsec.Decision) {
 	origins := map[string]int64{}
 	for proto, expected := range desired {
 		merged := maps.Clone(expected)
+		touched := make(map[string]*crowdsec.Decision)
 		for addr, e := range live {
 			if e.d.Proto != proto {
 				continue
 			}
-			if e.ban {
-				merged[addr] = e.d
-			} else {
+			if !e.ban {
 				delete(merged, addr)
+				continue
 			}
+			if kept, ok := merged[addr]; !ok || outlasts(e.d, kept) {
+				merged[addr] = e.d
+			}
+			touched[addr] = merged[addr]
 		}
+		m.noteOrigins(touched, nil)
 		metrics.SetActiveDecisions(metricsProtoName(proto), len(merged))
 		mergeOriginCounts(origins, originCounts(merged))
 	}
 	if len(desired) == len(m.enabledProtos()) {
 		metrics.ReplaceActiveDecisionsByOrigin(origins)
-		return
-	}
-	for origin, count := range origins {
-		metrics.SetActiveDecisionsByOrigin(origin, count)
 	}
 }
 

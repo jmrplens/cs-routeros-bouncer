@@ -14,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/jmrplens/cs-routeros-bouncer/internal/crowdsec"
+	"github.com/jmrplens/cs-routeros-bouncer/internal/metrics"
 	ros "github.com/jmrplens/cs-routeros-bouncer/internal/routeros"
 )
 
@@ -947,7 +948,7 @@ func TestNoteLive_ReplacedDeferredBanCounts(t *testing.T) {
 	d := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: origin}
 	mgr.beginPass()
 	e := mgr.noteLive(d, true)
-	mgr.markPassDeferred("10.0.0.1", d)
+	mgr.markPassDeferred(e)
 	mgr.markDone(e)
 	before := decisionCount(t, "ban", "ipv4", origin)
 
@@ -967,7 +968,7 @@ func TestSettleLive_DeferredLeftAloneCounts(t *testing.T) {
 	d := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: origin}
 	mgr.beginPass()
 	e := mgr.noteLive(d, true)
-	mgr.markPassDeferred("10.0.0.1", d)
+	mgr.markPassDeferred(e)
 	mgr.markSettled(e)
 	mgr.markDone(e)
 	before := decisionCount(t, "ban", "ipv4", origin)
@@ -1015,5 +1016,119 @@ func TestReconcile_NotesOriginsForLaterMoves(t *testing.T) {
 
 	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 0 || gb != 1 {
 		t.Fatalf("expected the count moved to %s, got %s=%v %s=%v", b, a, ga, b, gb)
+	}
+}
+
+// TestReconcile_LiveExtensionDuringPassKeepsItsOrigin covers a live ban from
+// another origin that extends an address during a pass: the pass must not
+// reset the address's origin to the one it planned with, or the ban's unban
+// takes the wrong origin off.
+func TestReconcile_LiveExtensionDuringPassKeepsItsOrigin(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{bulkAddCount: 1, listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "59m", Comment: "crowdsec-bouncer|a"},
+	}}
+	h := &bulkHookROS{mockROS: mock}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.ros = h
+	mgr.clock = func() time.Time { return now }
+	a, b := "insight-during-a", "insight-during-b"
+	x := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a}
+	y := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.2", Duration: time.Hour, Origin: a}
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{x}); err != nil {
+		t.Fatal(err)
+	}
+
+	longer := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour, Origin: b}
+	mgr.beginPass()
+	h.before = func() { mgr.liveBan(longer) }
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{x, y}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.settleLive()
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 1 || gb != 1 {
+		t.Fatalf("expected %s=1 %s=1 after the pass, got %v %v", a, b, ga, gb)
+	}
+
+	mgr.liveUnban(longer)
+
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 1 || gb != 0 {
+		t.Fatalf("expected the unban to take it off %s only, got %s=%v %s=%v", b, a, ga, b, gb)
+	}
+}
+
+// TestSettleLive_ShorterLiveBanKeepsLongestOrigin verifies that a live ban
+// shorter than the decision the pass expected for the address does not move
+// its count: it counts under its longest decision.
+func TestSettleLive_ShorterLiveBanKeepsLongestOrigin(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "23h59m", Comment: "crowdsec-bouncer|a"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+	a, b := "insight-shorter-a", "insight-shorter-b"
+	long := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: 24 * time.Hour, Origin: a}
+	mgr.beginPass()
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{long}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.liveBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: b})
+	mgr.settleLive()
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 1 || gb != 0 {
+		t.Fatalf("expected %s=1 %s=0, got %v %v", a, b, ga, gb)
+	}
+
+	mgr.liveUnban(long)
+
+	if ga, gb := originGauge(t, a), originGauge(t, b); ga != 0 || gb != 0 {
+		t.Fatalf("expected both 0 after the unban, got %s=%v %s=%v", a, ga, b, gb)
+	}
+}
+
+// TestReconcile_PartialPassLeavesOriginGauge verifies that a pass that could
+// not read one list leaves the per-origin gauge alone: an origin's decisions
+// can be on both lists, and the counts of one are not the origin's.
+func TestReconcile_PartialPassLeavesOriginGauge(t *testing.T) {
+	calls := 0
+	mock := &mockROS{}
+	mock.listAddressesFunc = func() error {
+		calls++
+		if calls == 2 {
+			return errors.New("i/o timeout")
+		}
+		return nil
+	}
+	mgr := newTestManager(mock, baseConfig())
+	a := "insight-partial-a"
+	metrics.SetActiveDecisionsByOrigin(a, 2)
+
+	_ = mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a},
+		{Proto: "ipv6", Value: "2001:db8::1", Duration: time.Hour, Origin: a},
+	})
+
+	if ga := originGauge(t, a); ga != 2 {
+		t.Fatalf("expected %s to stay at 2, got %v", a, ga)
+	}
+}
+
+// TestMarkPassDeferred_ReplacedRecordCounts covers a live ban the pass left
+// its count to after a later decision replaced it in the journal: it is
+// counted then, as settleLive will not see it.
+func TestMarkPassDeferred_ReplacedRecordCounts(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	origin := "insight-replaced-first"
+	d := &crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: origin}
+	mgr.beginPass()
+	e := mgr.noteLive(d, true)
+	mgr.markDone(e)
+	mgr.noteLive(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: origin}, false)
+	before := decisionCount(t, "ban", "ipv4", origin)
+
+	mgr.markPassDeferred(e)
+
+	if got := decisionCount(t, "ban", "ipv4", origin) - before; got != 1 {
+		t.Fatalf("expected the replaced ban counted, got %v", got)
 	}
 }

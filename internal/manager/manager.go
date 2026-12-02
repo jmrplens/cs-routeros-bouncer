@@ -1895,14 +1895,11 @@ func (m *Manager) reconcileAddresses(ctx context.Context, decisions []*crowdsec.
 	metrics.ObserveOperationDuration("reconcile", time.Since(start))
 	// A pass that read every list knows every origin, so an origin missing
 	// from it has no decisions left and is zeroed. A pass that could not read
-	// one list only refreshes the origins it saw: zeroing on it would retire
-	// the origins of the list it skipped.
+	// one list leaves the per-origin gauge as the live path keeps it: an
+	// origin's decisions can be on both lists, so the counts of the list it
+	// read are not the origin's, and setting them would drop the other's.
 	if complete {
 		metrics.ReplaceActiveDecisionsByOrigin(globalOriginCounts)
-	} else {
-		for origin, count := range globalOriginCounts {
-			metrics.SetActiveDecisionsByOrigin(origin, count)
-		}
 	}
 	return errors.Join(errs...)
 }
@@ -1958,7 +1955,10 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	// start; listedAt's clock (m.now) is the one the cache's ends use.
 	snapshotAt := listedAt.Add(-time.Since(start))
 	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, snapshotAt, listedAt))
-	m.noteOrigins(diff.shouldExist, live)
+	// The journal as it is now: a live decision noted since the pass planned
+	// has recorded its own origin, and recountActive records the one it
+	// counts.
+	m.noteOrigins(diff.shouldExist, m.liveFor(proto))
 	m.recordReconciliationMetrics(metricsProto, len(diff.shouldExist), added, removed)
 
 	event := m.logger.Info().
@@ -2344,7 +2344,7 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 		if countedLive && !liveNow[addr].counted {
 			// Still being applied: it counts if it adds, and settleLive
 			// counts it if it finds the address cached by these adds.
-			m.markPassDeferred(addr, liveNow[addr].d)
+			m.markPassDeferred(liveNow[addr].self)
 		}
 		event := changes.event(&m.logger).Str("address", entry.Address).Str("list", listName).Str("timeout", entry.Timeout)
 		if d := why.shouldExist[addr]; d != nil {
@@ -2513,17 +2513,17 @@ func (m *Manager) countedOrigin(addr, fallback string) string {
 	return fallback
 }
 
-// noteOrigins records, for each address the pass expects and the cache holds,
-// the origin the pass counts it under (originCounts): the expected decision's.
-// An address the live path owns keeps what the live path recorded.
-func (m *Manager) noteOrigins(shouldExist map[string]*crowdsec.Decision, live map[string]liveDuringPass) {
+// noteOrigins records, for each address of counted the cache holds, the
+// origin it is counted under: its decision's. An address with a live decision
+// in live is left to recountActive, which counts it after the pass.
+func (m *Manager) noteOrigins(counted map[string]*crowdsec.Decision, live map[string]liveDuringPass) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	if m.addressOrigin == nil {
-		m.addressOrigin = make(map[string]string, len(shouldExist))
+		m.addressOrigin = make(map[string]string, len(counted))
 	}
-	for addr, d := range shouldExist {
-		if e, noted := live[addr]; noted && e.owned() {
+	for addr, d := range counted {
+		if _, noted := live[addr]; noted {
 			continue
 		}
 		if _, cached := m.addressCache[addr]; cached {
