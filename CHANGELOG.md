@@ -1,3 +1,9 @@
+## [Unreleased]
+
+### Fixed
+
+- **An address with several decisions stays blocked as long as the longest one**: CrowdSec often holds more than one decision on an IP (two scenarios that fire on the same scan, or a scenario that fires again while its first ban lasts), and the router's entry got the timeout of whichever one the bouncer met first: a live ban for an address already on the router wrote nothing, and a reconciliation wrote the last decision the snapshot listed. Once that shorter timeout ran out, RouterOS dropped the entry while a longer decision was still active, and the address was unblocked until the next reconciliation added it again, again with any of its decisions' timeouts; with `crowdsec.reconciliation_interval: 0`, until the longer decision ended. On the reference RB5009, 262 of 2,114 banned addresses held more than one decision, 52 entries were shorter than their longest decision (by 49 h at the median, up to 151 h), and such re-adds were among the ~9% of passes, about 137 a day, that changed anything. A reconciliation now expects each address with its longest decision, reads each entry's remaining `timeout` with the list, and extends, by id, an entry that would run out more than a minute before that decision; a live ban for an address already on the router extends its entry the same way when the decision outlasts it. A decision longer than RouterOS keeps (`35w3d13h13m56s`) refreshes its capped entry once a day instead of on every pass, and an entry without a timeout is left as it is. Reading `timeout` made the listing of the RB5009's 2,106 entries take 238 ms instead of 210 ms (median of 40 interleaved reads each). The new `update` value of the `operation` label counts these extensions' errors and times the live ones
+
 ## [1.9.1] - 2026-11-11
 
 ### Changed

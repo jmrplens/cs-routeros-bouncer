@@ -302,19 +302,18 @@ func (c *Client) ListAddresses(ctx context.Context, proto, list, commentPrefix s
 	path := addressListPath(proto)
 
 	query := []string{"?list=" + list}
-	// Three properties, not five. `list` is whatever we just queried for, so
-	// asking the router to echo it back 22,000 times is pure cost; `timeout` is
-	// never read off an entry that came FROM the router — the reconcile diff
-	// feeds the removal path, which uses `.ID` alone, while every entry that
-	// carries a timeout into a write is one the bouncer built itself.
+	// Four properties, not five. `list` is whatever we just queried for, so
+	// asking the router to echo it back 22,000 times is pure cost.
 	//
 	// Measured against a live RB5009 holding 22,037 entries: the five-property
-	// print takes 2.24 s and the three-property one 1.78 s, so this is 0.46 s
-	// off a 2.17 s reconciliation. The saving is not only transfer — a
-	// count-only print of the same list still costs 1.18 s, which is the floor
-	// for traversing the records, and the rest scales with what each row has to
-	// serialize.
-	proplist := []string{".id", "address", "comment"}
+	// print takes 2.24 s and the three-property one (without `timeout`)
+	// 1.78 s. A count-only print of the same list still costs 1.18 s, which is
+	// the floor for traversing the records, and the rest scales with what each
+	// row has to serialize. `timeout` is read anyway: an address can hold
+	// several decisions, and reconciliation extends an entry whose remaining
+	// timeout is shorter than the longest of them, which it cannot see
+	// otherwise.
+	proplist := []string{".id", "address", "timeout", "comment"}
 
 	results, err := c.PrintContext(ctx, path, query, proplist)
 	if err != nil {
@@ -333,6 +332,7 @@ func (c *Client) ListAddresses(ctx context.Context, proto, list, commentPrefix s
 			// Not from the wire: the query pinned it, so this is the same value
 			// without the 22,000 round-trip copies of it.
 			List:    list,
+			Timeout: r["timeout"],
 			Comment: r["comment"],
 		})
 	}

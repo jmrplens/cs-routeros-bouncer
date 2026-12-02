@@ -33,8 +33,8 @@ func TestDurationToMikroTik(t *testing.T) {
 		{4 * time.Hour, "4h"},
 		{1 * time.Second, "1s"},
 		{7 * 24 * time.Hour, "7d"},
-		{maxTimeout, "248d13h13m56s"},
-		{maxTimeout - time.Second, "248d13h13m55s"},
+		{MaxTimeout, "248d13h13m56s"},
+		{MaxTimeout - time.Second, "248d13h13m55s"},
 		{time.Hour + time.Second, "1h1s"},
 		{time.Minute + time.Second, "1m1s"},
 	}

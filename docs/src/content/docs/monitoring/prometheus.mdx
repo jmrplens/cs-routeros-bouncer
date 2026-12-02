@@ -73,7 +73,7 @@ sum(crowdsec_bouncer_decisions_total{action="unban"})
 <Badge text="Counter" variant="success" />
 <Badge text="Labels: operation" variant="default" />
 
-Total errors by failed operation. The `operation` label takes the values `add`, `find`, `remove`, `reconcile`, and `firewall`.
+Total errors by failed operation. The `operation` label takes the values `add`, `find`, `remove`, `update` (extending an entry's timeout), `reconcile`, and `firewall`.
 
 ```text
 # Error rate across all operations
@@ -98,7 +98,7 @@ Whether the bouncer has an active connection to RouterOS (`1` = connected, `0` =
 <Badge text="Histogram" variant="danger" />
 <Badge text="Labels: operation" variant="default" />
 
-Duration of operations in seconds. Labels: `operation="add"`, `operation="remove"`, `operation="reconcile"`, `operation="bulk_add"`, `operation="bulk_remove"`.
+Duration of operations in seconds. Labels: `operation="add"`, `operation="remove"`, `operation="reconcile"`, `operation="bulk_add"`, `operation="bulk_remove"`, `operation="snapshot"` (fetching the active decisions for a reconciliation), `operation="update"` (a live ban extending an entry's timeout).
 
 ```text
 # p99 add operation latency

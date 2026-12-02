@@ -65,6 +65,13 @@ type Manager struct {
 	// is what lets an unban delete by id instead of paying a full table
 	// traversal to look one up. See unban for why a stale id is safe.
 	addressCache map[string]string
+	// addressEnds holds, for cached addresses whose entry's timeout is known,
+	// when that entry ends; the zero time means it has no timeout. It comes
+	// from the listing of a pass and from every add or extension the bouncer
+	// makes, and lets a live ban see that its decision outlasts the entry
+	// (see extendedTimeout). Same keys as addressCache, protected by cacheMu;
+	// nil until the first end is known.
+	addressEnds map[string]time.Time
 	// uncertain holds addresses whose add failed without the router refusing
 	// it: the add may still have reached the router. They are not cached, so a
 	// live ban adds them, and an unban looks them up instead of skipping them.
@@ -876,18 +883,30 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	addr := rosClient.NormalizeAddress(d.Value, d.Proto)
 
 	m.cacheMu.RLock()
-	_, inCache := m.addressCache[addr]
+	cachedID, inCache := m.addressCache[addr]
+	end, endKnown := m.addressEnds[addr]
 	m.cacheMu.RUnlock()
+	now := m.now()
 	if inCache {
 		// The cache is intentionally authoritative between reconciliation passes
 		// to avoid repeating RouterOS writes for duplicate live decisions. If an
 		// entry disappears from RouterOS between passes, reconcileAddresses will
 		// purge the stale cache key and re-add it when the decision remains active.
-		m.logger.Debug().
-			Str("address", d.Value).
-			Str("list", listName).
-			Msg("address already in cache, skipping duplicate ban")
-		return banCached
+		// The one write it allows is a longer timeout: an address can hold
+		// several decisions, and its entry has to last as long as the longest.
+		target, extend := extendedTimeout(now, end, decisionEnd(now, d))
+		if !endKnown || !extend {
+			m.logger.Debug().
+				Str("address", d.Value).
+				Str("list", listName).
+				Msg("address already in cache, skipping duplicate ban")
+			return banCached
+		}
+		if outcome, done := m.extendLive(d, addr, cachedID, listName, now, target, count); done {
+			return outcome
+		}
+		// The entry's id is unknown, or the entry is gone: AddAddress adds it,
+		// or finds it and refreshes its timeout.
 	}
 
 	timeout := ""
@@ -919,12 +938,16 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	}
 
 	// Update address cache, keeping the id AddAddress just returned.
-	m.cacheAddress(addr, entryID)
+	m.cacheAddressUntil(addr, entryID, decisionEnd(now, d))
 
 	if count {
 		metrics.RecordDecision("ban", metricsProto, d.Origin)
-		metrics.IncrActiveDecisions(metricsProto)
-		metrics.IncrActiveDecisionsByOrigin(d.Origin)
+		// A cached address was already counted active: this add only gave
+		// its entry a longer timeout, or put back one that had gone.
+		if !inCache {
+			metrics.IncrActiveDecisions(metricsProto)
+			metrics.IncrActiveDecisionsByOrigin(d.Origin)
+		}
 	}
 	metrics.ObserveOperationDuration("add", time.Since(start))
 
@@ -936,6 +959,87 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 		Str("scenario", d.Scenario).
 		Msg("banned address")
 	return banAdded
+}
+
+// extendLive gives the entry of a cached address the longer timeout of a live
+// ban, by its cached id. done is false when the id is unknown or the entry is
+// gone, so ban adds the address instead.
+func (m *Manager) extendLive(d *crowdsec.Decision, addr, id, listName string, now time.Time, target time.Duration, count bool) (outcome banOutcome, done bool) {
+	if id == "" {
+		return banCached, false
+	}
+	start := time.Now()
+	timeout := rosClient.DurationToMikroTik(target)
+	err := m.ros.UpdateAddressTimeout(d.Proto, id, timeout)
+	if errors.Is(err, rosClient.ErrNotFound) {
+		m.forgetAddress(addr)
+		return banCached, false
+	}
+	if err != nil {
+		m.logger.Error().Err(err).Str("address", d.Value).Str("list", listName).Msg("error extending address timeout")
+		metrics.RecordError("update")
+		return banFailed, true
+	}
+	m.cacheAddressUntil(addr, id, now.Add(target))
+	if count {
+		metrics.RecordDecision("ban", metricsProtoName(d.Proto), d.Origin)
+	}
+	metrics.ObserveOperationDuration("update", time.Since(start))
+	m.logger.Info().
+		Str("address", d.Value).
+		Str("list", listName).
+		Str("timeout", timeout).
+		Str("origin", d.Origin).
+		Str("scenario", d.Scenario).
+		Msg("extended address timeout")
+	return banAdded, true
+}
+
+// extendSlack is how much longer than its entry a decision has to last for
+// the bouncer to extend the entry: less is the seconds a decision's duration
+// moves while it travels. cappedExtendSlack is the same for a decision longer
+// than RouterOS keeps (MaxTimeout), whose entry loses a pass interval to the
+// cap every pass: it is refreshed once a day instead of on every pass.
+const (
+	extendSlack       = time.Minute
+	cappedExtendSlack = 24 * time.Hour
+)
+
+// extendedTimeout returns the timeout that makes an entry ending at end last
+// until want, and whether the entry needs it. A zero end or want means no
+// timeout: an entry without one never needs extending, and a decision without
+// one does not extend an entry, as an entry's timeout cannot be removed.
+func extendedTimeout(now, end, want time.Time) (time.Duration, bool) {
+	if end.IsZero() || want.IsZero() {
+		return 0, false
+	}
+	target := min(want.Sub(now), rosClient.MaxTimeout)
+	slack := extendSlack
+	if target == rosClient.MaxTimeout {
+		slack = cappedExtendSlack
+	}
+	if target-end.Sub(now) <= slack {
+		return 0, false
+	}
+	return target, true
+}
+
+// decisionEnd is when the entry of a decision added at now ends: the zero time
+// for a decision without a duration, whose entry has no timeout.
+func decisionEnd(now time.Time, d *crowdsec.Decision) time.Time {
+	if d.Duration <= 0 {
+		return time.Time{}
+	}
+	return now.Add(min(d.Duration, rosClient.MaxTimeout))
+}
+
+// entryEnd is when an entry listed at now with the RouterOS timeout ends: the
+// zero time when it has none.
+func entryEnd(now time.Time, timeout string) time.Time {
+	if timeout == "" {
+		return time.Time{}
+	}
+	return now.Add(time.Duration(rosClient.ParseMikroTikUptime(timeout) * float64(time.Second)))
 }
 
 // finishUnban records the cache eviction, metrics and log line shared by both
@@ -1715,15 +1819,18 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 		return reconcileResult{}, err
 	}
 
+	listedAt := m.now()
+
 	existing, foreign := splitForeignAddresses(listed, m.commentPrefix())
 	diff := buildReconcileDiff(proto, decisions, existing, foreign, m.commentPrefix())
 	live := m.liveFor(proto)
 	diff.leaveToLive(proto, live, foreign, m.commentPrefix())
 	m.notePassDesired(proto, diff.shouldExist)
-	m.refreshAddressCache(proto, diff.currentMap, live)
+	m.refreshAddressCache(proto, diff.currentMap, live, listedAt)
 	metricsProto := metricsProtoName(proto)
 	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd)
 	removed := m.removeStaleAddresses(ctx, proto, metricsProto, diff.toRemove)
+	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, start, listedAt))
 	m.recordReconciliationMetrics(metricsProto, len(diff.shouldExist), added, removed)
 
 	event := m.logger.Info().
@@ -1733,12 +1840,99 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 		Int("added", added).
 		Int("removed", removed).
 		Dur("elapsed", time.Since(start))
+	if extended > 0 {
+		event = event.Int("extended", extended)
+	}
 	if throttled := m.pacing().Waited() - waitedBefore; throttled > 0 {
 		event = event.Dur("throttled", throttled)
 	}
 	event.Msg("address reconciliation complete")
 
 	return reconcileResult{originCounts: originCounts(diff.shouldExist)}, addErr
+}
+
+// shortEntry is a listed entry whose timeout runs out before the longest
+// active decision on its address, and when that decision ends.
+type shortEntry struct {
+	entry rosClient.AddressEntry
+	want  time.Time
+}
+
+// shortEntries returns the entries of the pass's listing, taken at listedAt,
+// that end before the decision the pass expects for them, whose durations
+// count from snapshotAt. It skips the addresses the live path owns during the
+// pass, as the listing may predate what it did.
+func shortEntries(diff reconcileDiff, live map[string]liveDuringPass, snapshotAt, listedAt time.Time) []shortEntry {
+	var short []shortEntry
+	for addr, decision := range diff.shouldExist {
+		entry, listed := diff.currentMap[addr]
+		if !listed {
+			continue
+		}
+		if e, noted := live[addr]; noted && e.owned() {
+			continue
+		}
+		// Uncapped, unlike decisionEnd: extendedTimeout caps it, and needs to
+		// see the cap.
+		var want time.Time
+		if decision.Duration > 0 {
+			want = snapshotAt.Add(decision.Duration)
+		}
+		if _, extend := extendedTimeout(listedAt, entryEnd(listedAt, entry.Timeout), want); extend {
+			short = append(short, shortEntry{entry: entry, want: want})
+		}
+	}
+	return short
+}
+
+// extendShortEntries gives each short entry the timeout of its longest
+// decision, by id, one at a time and paced like the removals, and returns how
+// many it extended. An entry gone from the router leaves the cache, so a live
+// ban adds it again; the next pass adds it if its decision is still active.
+func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []shortEntry) int {
+	extended := 0
+	for _, s := range short {
+		if ctx.Err() != nil {
+			break
+		}
+		release, err := m.pacing().Entry(ctx)
+		if err != nil {
+			break
+		}
+		now := m.now()
+		target := min(s.want.Sub(now), rosClient.MaxTimeout)
+		if target <= 0 {
+			release()
+			continue
+		}
+		updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, rosClient.DurationToMikroTik(target))
+		release()
+		switch {
+		case updateErr == nil:
+			extended++
+			m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
+		case errors.Is(updateErr, rosClient.ErrNotFound):
+			m.forgetAddress(s.entry.Address)
+		default:
+			m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
+			metrics.RecordError("update")
+		}
+	}
+	return extended
+}
+
+// noteExtended records the new end of an entry a pass extended, unless the
+// live path has since given the address another entry or a later end.
+func (m *Manager) noteExtended(addr, id string, end time.Time) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if cached, ok := m.addressCache[addr]; !ok || cached != id {
+		return
+	}
+	if known, ok := m.addressEnds[addr]; ok && (known.IsZero() || known.After(end)) {
+		return
+	}
+	m.setEndLocked(addr, end)
 }
 
 // buildReconcileDiff computes additions and removals from desired and current address state.
@@ -1772,6 +1966,8 @@ func splitForeignAddresses(listed []rosClient.AddressEntry, commentPrefix string
 }
 
 // desiredAddressMap indexes active decisions by normalized RouterOS address.
+// An address with several decisions is indexed by the one that lasts longest:
+// its entry's timeout comes from it.
 func desiredAddressMap(proto string, decisions []*crowdsec.Decision) map[string]*crowdsec.Decision {
 	shouldExist := make(map[string]*crowdsec.Decision)
 	for _, decision := range decisions {
@@ -1779,9 +1975,25 @@ func desiredAddressMap(proto string, decisions []*crowdsec.Decision) map[string]
 			continue
 		}
 		addr := rosClient.NormalizeAddress(decision.Value, proto)
+		if kept, ok := shouldExist[addr]; ok && !outlasts(decision, kept) {
+			continue
+		}
 		shouldExist[addr] = decision
 	}
 	return shouldExist
+}
+
+// outlasts reports whether decision a lasts longer than b. A decision without
+// a duration lasts for ever.
+func outlasts(a, b *crowdsec.Decision) bool {
+	switch {
+	case b.Duration <= 0:
+		return false
+	case a.Duration <= 0:
+		return true
+	default:
+		return a.Duration > b.Duration
+	}
 }
 
 // currentAddressMap indexes RouterOS address-list entries by normalized address.
@@ -1835,7 +2047,7 @@ func staleAddressEntries(shouldExist map[string]*crowdsec.Decision, currentMap m
 // reconciliation. It leaves the addresses the live path owns during the pass
 // (liveDuringPass.owned) as the live path left them: the listing may predate
 // what it did.
-func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosClient.AddressEntry, live map[string]liveDuringPass) {
+func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosClient.AddressEntry, live map[string]liveDuringPass, listedAt time.Time) {
 	// Hold cacheMu through the full replacement for this protocol so concurrent
 	// live bans and unbans never observe a partially refreshed cache.
 	// Large reconciliations may briefly block live handlers, but correctness wins
@@ -1850,6 +2062,7 @@ func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosCli
 		_, listed := currentMap[addr]
 		if strings.Contains(addr, ":") == (proto == "ipv6") && !listed && !liveOwns(addr) {
 			delete(m.addressCache, addr)
+			delete(m.addressEnds, addr)
 		}
 	}
 	// The listing is the router's state: no address of this protocol is
@@ -1865,6 +2078,7 @@ func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosCli
 		// re-discover it with a full traversal.
 		if !liveOwns(addr) {
 			m.addressCache[addr] = entry.ID
+			m.setEndLocked(addr, entryEnd(listedAt, entry.Timeout))
 		}
 	}
 }
@@ -1947,6 +2161,7 @@ func (m *Manager) bulkAddMethod() string {
 
 // addEntriesToCache records newly added address-list entries in the fast-path cache.
 func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry) {
+	now := m.now()
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	for _, entry := range entries {
@@ -1955,6 +2170,7 @@ func (m *Manager) addEntriesToCache(proto string, entries []rosClient.BulkEntry)
 		// not per-entry ids, so its keys carry none until the next reconcile
 		// pass fills them in; an empty id means an unban looks it up.
 		m.addressCache[addr] = entry.ID
+		m.setEndLocked(addr, entryEnd(now, entry.Timeout))
 	}
 }
 
@@ -1984,12 +2200,22 @@ func (m *Manager) knownAddress(addr string) (id string, known bool) {
 	return id, cached || uncertain
 }
 
-// cacheAddress records addr as on the router under the entry id.
-func (m *Manager) cacheAddress(addr, id string) {
+// cacheAddressUntil records addr as on the router under the entry id, ending
+// at end (the zero time: no timeout).
+func (m *Manager) cacheAddressUntil(addr, id string, end time.Time) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	m.addressCache[addr] = id
+	m.setEndLocked(addr, end)
 	delete(m.uncertain, addr)
+}
+
+// setEndLocked records when addr's entry ends. cacheMu must be held.
+func (m *Manager) setEndLocked(addr string, end time.Time) {
+	if m.addressEnds == nil {
+		m.addressEnds = make(map[string]time.Time)
+	}
+	m.addressEnds[addr] = end
 }
 
 // forgetAddress records addr as not on the router.
@@ -1997,6 +2223,7 @@ func (m *Manager) forgetAddress(addr string) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	delete(m.addressCache, addr)
+	delete(m.addressEnds, addr)
 	delete(m.uncertain, addr)
 }
 
@@ -2075,6 +2302,7 @@ func (m *Manager) removeEntriesFromCache(entries []rosClient.AddressEntry) {
 	defer m.cacheMu.Unlock()
 	for _, entry := range entries {
 		delete(m.addressCache, entry.Address)
+		delete(m.addressEnds, entry.Address)
 	}
 }
 
