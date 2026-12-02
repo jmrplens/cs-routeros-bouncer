@@ -222,6 +222,9 @@ type BulkEntry struct {
 	// ID is the RouterOS id of the entry, set by the per-entry adds
 	// (AddAddressesEach, Pool.AddAddresses); a script cannot report it.
 	ID string
+	// Kept is set when the address was already listed with a longer timeout,
+	// or none, which the refresh kept: Timeout is then what it had left.
+	Kept bool
 }
 
 // quoteScript escapes a value for interpolation into a double-quoted RouterOS

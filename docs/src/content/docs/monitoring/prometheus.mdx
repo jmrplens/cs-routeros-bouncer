@@ -35,7 +35,7 @@ crowdsec_bouncer_active_decisions{proto="ipv6"}
 <Badge text="Gauge" variant="note" />
 <Badge text="Labels: origin" variant="default" />
 
-Active decisions broken down by their source. An address counts under the origin of the longest decision it holds, and moves when a longer one from another origin arrives. Incremented and decremented in real time during streaming, and rewritten by every reconciliation pass that reads all the lists: an origin whose decisions have all gone drops to 0.
+The addresses the bouncer holds on the router, broken down by the source of the decision each entry lasts for: the longest decision on the address. An address moves to another origin when a longer decision from it arrives, and leaves the gauge when its entry is removed or runs out, so an origin whose decisions have all gone drops to 0. A decision whose address could not be added, or is held by an entry the bouncer does not own, is not counted here, unlike in `crowdsec_bouncer_active_decisions`.
 
 | Label    | Values                                            | Description                                                                                                                                                                                                                               |
 | -------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -105,7 +105,7 @@ func TestReconcile_LeavesLiveAddressesToTheLivePath(t *testing.T) {
 	mgr.liveBan(liveDecision("203.0.113.5", "crowdsec"))
 
 	snapshot := []*crowdsec.Decision{liveDecision("203.0.113.2", "crowdsec"), liveDecision("203.0.113.4", "crowdsec")}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -144,7 +144,7 @@ func TestReconcile_RefreshLeavesLiveCacheEntries(t *testing.T) {
 	mgr.liveBan(liveDecision("203.0.113.3", "crowdsec")) // may have reached the router
 	mock.addAddressErr = nil
 
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -322,7 +322,7 @@ func TestSettleLive_RecountsActiveDecisions(t *testing.T) {
 	mgr := ipv4Manager(mock)
 	mgr.beginPass()
 	snapshot := []*crowdsec.Decision{liveDecision("203.0.113.21", "recount-cs"), liveDecision("203.0.113.22", "recount-capi")}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	mgr.liveBan(liveDecision("203.0.113.23", "recount-cs"))
@@ -828,7 +828,7 @@ func TestReconcile_LeavesLiveIPv6AddressesToTheLivePath(t *testing.T) {
 	if live := mgr.liveFor("ip"); len(live) != 0 {
 		t.Fatalf("expected no IPv6 record on the IPv4 pass, got %v", live)
 	}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ipv6", nil, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ipv6", nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if got := removedIDs(mock); len(got) != 0 {
@@ -849,7 +849,7 @@ func TestReconcile_RepairsAStaleCachedLiveBan(t *testing.T) {
 	mgr.liveBan(liveDecision(addr, "crowdsec")) // cached: nothing written
 
 	snapshot := []*crowdsec.Decision{liveDecision(addr, "crowdsec")}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -875,7 +875,7 @@ func TestReconcile_RemovesAListedUncachedLiveUnban(t *testing.T) {
 	mgr.liveUnban(liveDecision(addr, "crowdsec")) // unknown: nothing removed
 
 	snapshot := []*crowdsec.Decision{liveDecision(addr, "crowdsec")} // taken before the unban
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -895,7 +895,7 @@ func TestReconcile_LeavesARefusedLiveBanAlone(t *testing.T) {
 	mgr.liveBan(liveDecision(addr, "crowdsec"))
 
 	snapshot := []*crowdsec.Decision{liveDecision(addr, "crowdsec")}
-	if _, err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
+	if err := mgr.reconcileProtocolAddresses(context.Background(), "ip", snapshot, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if len(mock.bulkAddCalls) != 0 {

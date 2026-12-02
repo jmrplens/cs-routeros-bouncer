@@ -262,13 +262,11 @@ func recordDeferred(e *liveDuringPass) {
 
 // recountActive sets the active-decision gauges from what the pass expected
 // for each protocol it read and the last word of each live decision: what the
-// gauges would show had the decisions waited for the pass to end. An address
-// counts under its longest decision, as in the pass's plan (leaveToLive), and
-// the cache records that origin for it (noteOrigins). Like
-// reconcileAddresses, it sets the per-origin gauge only when the pass read
-// every list.
+// gauges would show had the decisions waited for the pass to end. The
+// per-origin gauge counts the cache's origins: an address the pass left to
+// the live path that has none yet, as its live ban found it cached by the
+// pass's adds, gets its longest decision's, as in the pass's plan.
 func (m *Manager) recountActive(live map[string]*liveDuringPass, desired map[string]map[string]*crowdsec.Decision) {
-	origins := map[string]int64{}
 	for proto, expected := range desired {
 		merged := maps.Clone(expected)
 		touched := make(map[string]*crowdsec.Decision)
@@ -285,12 +283,8 @@ func (m *Manager) recountActive(live map[string]*liveDuringPass, desired map[str
 			}
 			touched[addr] = merged[addr]
 		}
-		m.noteOrigins(touched, nil)
+		m.noteMissingOrigins(touched)
 		metrics.SetActiveDecisions(metricsProtoName(proto), len(merged))
-		mergeOriginCounts(origins, originCounts(merged))
-	}
-	if len(desired) == len(m.enabledProtos()) {
-		metrics.ReplaceActiveDecisionsByOrigin(origins)
 	}
 }
 

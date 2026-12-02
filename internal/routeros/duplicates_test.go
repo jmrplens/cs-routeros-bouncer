@@ -251,24 +251,70 @@ func TestPoolAddAddresses_DuplicatesFoundTogether(t *testing.T) {
 	}
 }
 
-// TestDuplicateAddressUpdateAttrs_PermanentOnTimedEntry verifies that a
-// duplicate refresh without a timeout gives an entry that has one MaxTimeout,
-// since RouterOS cannot take the timeout away, and leaves alone an entry
-// without one.
-func TestDuplicateAddressUpdateAttrs_PermanentOnTimedEntry(t *testing.T) {
+// TestDuplicateAddressUpdateAttrs verifies how a duplicate is refreshed: a
+// longer timeout is set, a shorter one is not (the entry keeps its own and
+// says so), a permanent ban on a timed entry gets MaxTimeout, and an entry
+// without a timeout keeps none.
+func TestDuplicateAddressUpdateAttrs(t *testing.T) {
 	for name, tc := range map[string]struct {
 		timeout, existing, want string
+		kept                    bool
 	}{
-		"timeout asked":               {"4h", "1h", "4h"},
-		"permanent on a timed entry":  {"", "1h", DurationToMikroTik(MaxTimeout)},
-		"permanent on a static entry": {"", "", ""},
-		"timeout asked, static entry": {"4h", "", "4h"},
+		"longer asked":                {"4h", "1h", "4h", false},
+		"shorter asked":               {"1h", "4h", "", true},
+		"same asked":                  {"1h", "1h", "1h", false},
+		"permanent on a timed entry":  {"", "1h", DurationToMikroTik(MaxTimeout), false},
+		"permanent on a static entry": {"", "", "", false},
+		"timed on a static entry":     {"4h", "", "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := duplicateAddressUpdateAttrs(tc.timeout, tc.existing, "c")["timeout"]; got != tc.want {
-				t.Fatalf("got timeout %q, want %q", got, tc.want)
+			attrs, kept := duplicateAddressUpdateAttrs(tc.timeout, tc.existing, "c")
+			if attrs["timeout"] != tc.want || kept != tc.kept {
+				t.Fatalf("got timeout %q kept %v, want %q %v", attrs["timeout"], kept, tc.want, tc.kept)
+			}
+			if attrs["comment"] != "c" {
+				t.Fatalf("expected the comment refreshed, got %v", attrs)
 			}
 		})
+	}
+}
+
+// TestAddAddress_DuplicateKeepsLongerTimeout verifies that a duplicate with a
+// longer timeout than asked keeps it, and AddAddress reports what it has left.
+func TestAddAddress_DuplicateKeepsLongerTimeout(t *testing.T) {
+	mc := newMockConn()
+	c := newTestClient(mc)
+	mc.pushError(newDuplicateDeviceError())
+	mc.pushReply(reReply(map[string]string{".id": "*AB", "address": "1.2.3.4", "list": "crowdsec", "timeout": "22h", "comment": "c"}))
+	mc.pushReply(emptyReply())
+
+	id, err := c.AddAddress("ip", "crowdsec", "1.2.3.4", "18m", "c")
+	var kept *KeptTimeoutError
+	if !errors.As(err, &kept) || id != "*AB" || kept.ID != "*AB" || kept.Timeout != "22h" {
+		t.Fatalf("expected the 22h entry kept and reported, got %q, %v", id, err)
+	}
+	for _, call := range mc.calls {
+		if call[0] == "/ip/firewall/address-list/set" && slices.Contains(call, "=timeout=18m") {
+			t.Fatalf("expected no shorter timeout written, got %v", call)
+		}
+	}
+}
+
+// TestAddAddressesEach_DuplicateKeepsLongerTimeout is the bulk path's version:
+// the entry reports the timeout it kept, for the cache.
+func TestAddAddressesEach_DuplicateKeepsLongerTimeout(t *testing.T) {
+	mc := newMockConn()
+	c := newTestClient(mc)
+	mc.pushError(newDuplicateDeviceError())
+	mc.pushReply(reReply(map[string]string{".id": "*A1", "address": "10.0.0.1", "timeout": "22h", "comment": "c"}))
+	mc.pushReply(emptyReply())
+	entries := []BulkEntry{{Address: "10.0.0.1", Timeout: "18m", Comment: "c"}}
+
+	if added, failed, err := c.AddAddressesEach(context.Background(), "ip", "crowdsec", entries); added != 1 || len(failed) != 0 || err != nil {
+		t.Fatalf("expected the duplicate refreshed, got %d, %+v, %v", added, failed, err)
+	}
+	if entries[0].Timeout != "22h" || entries[0].ID != "*A1" || !entries[0].Kept {
+		t.Fatalf("expected the entry to report the 22h it kept, got %+v", entries[0])
 	}
 }
 

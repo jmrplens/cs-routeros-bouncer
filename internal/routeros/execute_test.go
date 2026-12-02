@@ -79,7 +79,7 @@ func TestBulkAddAddresses_ExecuteFailuresRetriedEach(t *testing.T) {
 	mc.pushError(newDuplicateDeviceError())                // retry 1.1.1.1: already on the router
 	mc.pushError(newDeviceError("failure: invalid value")) // retry 2.2.2.2: refused
 	// then the duplicates, found together and refreshed
-	mc.pushReply(reReply(map[string]string{".id": "*A1", "address": "1.1.1.1", "list": "list", "comment": "old"}))
+	mc.pushReply(reReply(map[string]string{".id": "*A1", "address": "1.1.1.1", "list": "list", "timeout": "30m", "comment": "old"}))
 	mc.pushReply(emptyReply())
 
 	added, failed, err := c.BulkAddAddresses(context.Background(), "ip", "list", entries)

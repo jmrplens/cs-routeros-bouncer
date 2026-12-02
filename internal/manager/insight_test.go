@@ -14,7 +14,6 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/jmrplens/cs-routeros-bouncer/internal/crowdsec"
-	"github.com/jmrplens/cs-routeros-bouncer/internal/metrics"
 	ros "github.com/jmrplens/cs-routeros-bouncer/internal/routeros"
 )
 
@@ -1087,11 +1086,13 @@ func TestSettleLive_ShorterLiveBanKeepsLongestOrigin(t *testing.T) {
 }
 
 // TestReconcile_PartialPassLeavesOriginGauge verifies that a pass that could
-// not read one list leaves the per-origin gauge alone: an origin's decisions
-// can be on both lists, and the counts of one are not the origin's.
+// not read one list leaves the origins of that list's addresses counted: an
+// origin's decisions can be on both lists.
 func TestReconcile_PartialPassLeavesOriginGauge(t *testing.T) {
+	mock := &mockROS{addAddressID: "*6", listAddresses: []ros.AddressEntry{
+		{ID: "*4", Address: "10.0.0.1", Timeout: "59m", Comment: "crowdsec-bouncer|a"},
+	}}
 	calls := 0
-	mock := &mockROS{}
 	mock.listAddressesFunc = func() error {
 		calls++
 		if calls == 2 {
@@ -1101,7 +1102,7 @@ func TestReconcile_PartialPassLeavesOriginGauge(t *testing.T) {
 	}
 	mgr := newTestManager(mock, baseConfig())
 	a := "insight-partial-a"
-	metrics.SetActiveDecisionsByOrigin(a, 2)
+	mgr.ban(&crowdsec.Decision{Proto: "ipv6", Value: "2001:db8::1", Duration: time.Hour, Origin: a}, true)
 
 	_ = mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
 		{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: a},
@@ -1109,7 +1110,7 @@ func TestReconcile_PartialPassLeavesOriginGauge(t *testing.T) {
 	})
 
 	if ga := originGauge(t, a); ga != 2 {
-		t.Fatalf("expected %s to stay at 2, got %v", a, ga)
+		t.Fatalf("expected %s at 2, got %v", a, ga)
 	}
 }
 

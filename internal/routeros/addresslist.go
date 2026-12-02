@@ -202,12 +202,17 @@ func (c *Client) refreshDuplicate(path, list, addr string, e *BulkEntry, found m
 	case !OwnedComment(existing.Comment, c.ownerPrefix):
 		return fmt.Errorf("add address %s to %s: %w", addr, list, ErrForeignEntry)
 	}
-	if attrs := duplicateAddressUpdateAttrs(e.Timeout, existing.Timeout, e.Comment); len(attrs) > 0 {
+	attrs, kept := duplicateAddressUpdateAttrs(e.Timeout, existing.Timeout, e.Comment)
+	if len(attrs) > 0 {
 		if err := c.Set(path, existing.ID, attrs); err != nil {
 			return fmt.Errorf("add address %s to %s: duplicate entry and update failed: %w", addr, list, err)
 		}
 	}
 	e.ID = existing.ID
+	if kept {
+		// The entry lasts as it did: what the caller caches.
+		e.Timeout, e.Kept = existing.Timeout, true
+	}
 	return nil
 }
 
@@ -258,36 +263,60 @@ func (c *Client) updateDuplicateAddress(path, proto, list, address, timeout, com
 		return "", fmt.Errorf("add address %s to %s: %w", address, list, ErrForeignEntry)
 	}
 
-	updateAttrs := duplicateAddressUpdateAttrs(timeout, existing.Timeout, comment)
-	if len(updateAttrs) == 0 {
-		log.Debug().Str("address", address).Str("list", list).Msg("address already exists, no update needed")
-		return existing.ID, nil
+	updateAttrs, kept := duplicateAddressUpdateAttrs(timeout, existing.Timeout, comment)
+	if len(updateAttrs) > 0 {
+		if updErr := c.Set(path, existing.ID, updateAttrs); updErr != nil {
+			return "", fmt.Errorf("add address %s to %s: duplicate entry and update failed: %w", address, list, updErr)
+		}
 	}
-
-	if updErr := c.Set(path, existing.ID, updateAttrs); updErr != nil {
-		return "", fmt.Errorf("add address %s to %s: duplicate entry and update failed: %w", address, list, updErr)
+	log.Debug().Str("address", address).Str("list", list).Bool("kept_timeout", kept).Msg("address already exists, refreshed existing entry")
+	if kept {
+		return existing.ID, &KeptTimeoutError{ID: existing.ID, Timeout: existing.Timeout}
 	}
-	log.Debug().Str("address", address).Str("list", list).Msg("address already exists, updated existing entry")
 	return existing.ID, nil
 }
 
+// KeptTimeoutError is AddAddress's report that the address was already on
+// the list with a longer timeout than asked, or none, and kept it: the add
+// succeeded, and the entry, ID, lasts Timeout from the lookup ("" for no
+// timeout), not what was asked.
+type KeptTimeoutError struct {
+	ID      string
+	Timeout string
+}
+
+func (e *KeptTimeoutError) Error() string {
+	if e.Timeout == "" {
+		return "address already listed without a timeout, kept"
+	}
+	return "address already listed with a longer timeout, kept: " + e.Timeout
+}
+
 // duplicateAddressUpdateAttrs builds the fields used to refresh a duplicate
-// whose entry has existingTimeout left. No timeout asks for an entry without
-// one, which RouterOS cannot make of an entry with one ("invalid time value"
-// for none-dynamic and none-static on 7.24.4): it gets MaxTimeout instead,
-// as a pass gives an entry a decision without a duration holds.
-func duplicateAddressUpdateAttrs(timeout, existingTimeout, comment string) map[string]string {
+// whose entry has existingTimeout left (empty: none), and reports whether the
+// entry keeps a longer timeout than asked, or none (kept). A refresh never
+// shortens an entry: another decision may hold the address for longer, and
+// the bouncer would leave it unblocked once the shorter timeout ran out. No
+// timeout asks for an entry without one, which RouterOS cannot make of an
+// entry with one ("invalid time value" for none-dynamic and none-static on
+// 7.24.4): it gets MaxTimeout instead, as a pass gives an entry a decision
+// without a duration holds.
+func duplicateAddressUpdateAttrs(timeout, existingTimeout, comment string) (map[string]string, bool) {
 	updateAttrs := make(map[string]string)
+	kept := false
 	switch {
-	case timeout != "":
-		updateAttrs["timeout"] = timeout
-	case existingTimeout != "":
+	case timeout == "" && existingTimeout != "":
 		updateAttrs["timeout"] = DurationToMikroTik(MaxTimeout)
+	case timeout == "":
+	case existingTimeout == "" || ParseMikroTikUptime(existingTimeout) > ParseMikroTikUptime(timeout):
+		kept = true
+	default:
+		updateAttrs["timeout"] = timeout
 	}
 	if comment != "" {
 		updateAttrs["comment"] = comment
 	}
-	return updateAttrs
+	return updateAttrs, kept
 }
 
 // RemoveAddress removes an address-list entry by its MikroTik .id.

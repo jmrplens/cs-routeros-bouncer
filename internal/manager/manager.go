@@ -82,10 +82,13 @@ type Manager struct {
 	// Protected by cacheMu, and cleared with the address's end.
 	mayLast map[string]time.Time
 	// addressOrigin is the origin each cached address counts under in the
-	// per-origin active gauge, when known: a longer decision from another
-	// origin moves it (countUnder), and its unban takes it off that origin.
-	// Protected by cacheMu, and cleared with the address's end.
+	// per-origin active gauge, and originCount how many count under each:
+	// the gauge is originCount, written whenever it changes (setOriginLocked,
+	// dropOriginLocked), so the two cannot drift apart. A ban records its
+	// decision's origin, a pass its expected decision's, and dropping the
+	// address from the cache drops its origin. Protected by cacheMu.
 	addressOrigin map[string]string
+	originCount   map[string]int64
 	// streamedID is the highest Local API decision id the stream has handed
 	// to the manager. A pass's decision above it has not come through the
 	// stream yet: the pass applies it first, and counts it as the stream
@@ -922,6 +925,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 		// several decisions, and its entry has to last as long as the longest.
 		target, extend := extendedTimeout(now, end, decisionEnd(now, d))
 		if !endKnown || !extend {
+			m.countIfLastsAsLong(addr, d, now, end, endKnown)
 			m.logger.Debug().
 				Str("address", d.Value).
 				Str("list", listName).
@@ -943,6 +947,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	// returning the existing ID with nil error. An entry with a foreign comment
 	// is left alone and not cached, so no unban removes it.
 	entryID, err := m.ros.AddAddress(d.Proto, listName, d.Value, timeout, comment)
+	kept, err := keptTimeout(err)
 	if errors.Is(err, rosClient.ErrForeignEntry) {
 		m.logger.Info().Str("address", d.Value).Str("list", listName).Msg("address already held by a foreign entry, left alone")
 		return banLeftAlone
@@ -962,7 +967,7 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 	// Update address cache, keeping the id AddAddress just returned.
 	// The end counts from the reply: the router set the timeout before it,
 	// so the cached end is never earlier than the router's (ranOut).
-	m.cacheAddressUntil(addr, entryID, decisionEnd(m.now(), d))
+	m.cacheAddressUntil(addr, entryID, keptEnd(kept, m.now(), decisionEnd(m.now(), d)))
 
 	if count {
 		metrics.RecordDecision("ban", metricsProto, d.Origin)
@@ -973,8 +978,8 @@ func (m *Manager) ban(d *crowdsec.Decision, count bool) banOutcome {
 		if !c.wasCached {
 			metrics.IncrActiveDecisions(metricsProto)
 		}
-		m.countUnder(addr, d.Origin, !c.wasCached, c.ranOutOrigin)
 	}
+	m.countUnderUnlessKept(addr, d.Origin, kept)
 	metrics.ObserveOperationDuration("add", time.Since(start))
 
 	m.logger.Info().
@@ -993,8 +998,6 @@ type cachedState struct {
 	wasCached bool      // the cache held an entry: the address counts active
 	end       time.Time // when the entry ends, if endKnown; zero: never
 	endKnown  bool
-	// ranOutOrigin is the origin a run-out entry counted under, if known.
-	ranOutOrigin string
 }
 
 // cachedEntry reports what the cache says of addr for a ban at now. An entry
@@ -1005,11 +1008,10 @@ func (m *Manager) cachedEntry(addr string, now time.Time) cachedState {
 	m.cacheMu.RLock()
 	id, inCache := m.addressCache[addr]
 	end, endKnown := m.addressEnds[addr]
-	origin := m.addressOrigin[addr]
 	m.cacheMu.RUnlock()
 	if inCache && endKnown && !end.IsZero() && !end.After(now) {
 		m.forgetEntry(addr, id)
-		return cachedState{wasCached: true, ranOutOrigin: origin}
+		return cachedState{wasCached: true}
 	}
 	return cachedState{inCache: inCache, wasCached: inCache, end: end, endKnown: endKnown}
 }
@@ -1030,6 +1032,7 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now ti
 	if cached && endKnown {
 		var extend bool
 		if target, extend = extendedTimeout(now, end, decisionEnd(now, d)); !extend {
+			m.countIfLastsAsLong(addr, d, now, end, true)
 			return banCached
 		}
 	}
@@ -1037,6 +1040,7 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now ti
 	start := time.Now()
 	timeout := rosClient.DurationToMikroTik(target)
 	err := rosClient.ErrNotFound
+	var kept *rosClient.KeptTimeoutError
 	if cached && id != "" {
 		err = m.ros.UpdateAddressTimeout(d.Proto, id, timeout)
 	}
@@ -1044,6 +1048,7 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now ti
 		// No id to set, or the entry is gone: AddAddress adds the address,
 		// or finds the entry the router holds and refreshes its timeout.
 		id, err = m.ros.AddAddress(d.Proto, listName, d.Value, timeout, buildAddressComment(m.commentPrefix(), d))
+		kept, err = keptTimeout(err)
 		switch {
 		case errors.Is(err, rosClient.ErrForeignEntry):
 			m.forgetAddress(addr)
@@ -1067,12 +1072,13 @@ func (m *Manager) extendLive(d *crowdsec.Decision, addr, listName string, now ti
 		metrics.RecordError("update")
 		return banFailed
 	}
-	m.cacheAddressUntil(addr, id, m.now().Add(target)) // from the reply, as in ban
+	m.cacheAddressUntil(addr, id, keptEnd(kept, m.now(), m.now().Add(target))) // from the reply, as in ban
+	// The entry now lasts for this decision: the address counts under its
+	// origin.
+	m.countUnderUnlessKept(addr, d.Origin, kept)
 	if count {
-		// The address was already counted active: only the decision counts,
-		// and the address now counts under its origin.
+		// The address was already counted active: only the decision counts.
 		metrics.RecordDecision("ban", metricsProtoName(d.Proto), d.Origin)
-		m.countUnder(addr, d.Origin, false, "")
 	}
 	metrics.ObserveOperationDuration("update", time.Since(start))
 	m.logger.Info().
@@ -1150,13 +1156,11 @@ func entryEnd(now time.Time, timeout string) time.Time {
 // no longer enforced and the decision is settled. count records the decision's
 // metrics, as in ban.
 func (m *Manager) finishUnban(d *crowdsec.Decision, addr, metricsProto, listName string, start time.Time, alreadyGone, count bool) {
-	countedUnder := m.countedOrigin(addr, d.Origin)
-	m.forgetAddress(addr)
+	m.forgetAddress(addr) // and its origin, off the per-origin gauge
 
 	if count {
 		metrics.RecordDecision("unban", metricsProto, d.Origin)
 		metrics.DecrActiveDecisions(metricsProto)
-		metrics.DecrActiveDecisionsByOrigin(countedUnder)
 	}
 	if !start.IsZero() {
 		metrics.ObserveOperationDuration("remove", time.Since(start))
@@ -1871,36 +1875,20 @@ func (m *Manager) reconcileAddresses(ctx context.Context, decisions []*crowdsec.
 	m.logger.Info().Int("decisions", len(decisions)).Msg("reconciling addresses with MikroTik")
 
 	start := time.Now()
-	globalOriginCounts := map[string]int64{}
-	complete := true
 
 	var errs []error
 	for _, proto := range m.enabledProtos() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		result, err := m.reconcileProtocolAddresses(ctx, proto, decisions, start)
-		if err != nil {
+		if err := m.reconcileProtocolAddresses(ctx, proto, decisions, start); err != nil {
 			errs = append(errs, fmt.Errorf("reconcile %s: %w", proto, err))
 		}
-		// A protocol whose list could not be read has no counts; one whose
-		// adds failed still counts what it read.
-		if result.originCounts == nil {
-			complete = false
-			continue
-		}
-		mergeOriginCounts(globalOriginCounts, result.originCounts)
 	}
 
 	metrics.ObserveOperationDuration("reconcile", time.Since(start))
-	// A pass that read every list knows every origin, so an origin missing
-	// from it has no decisions left and is zeroed. A pass that could not read
-	// one list leaves the per-origin gauge as the live path keeps it: an
-	// origin's decisions can be on both lists, so the counts of the list it
-	// read are not the origin's, and setting them would drop the other's.
-	if complete {
-		metrics.ReplaceActiveDecisionsByOrigin(globalOriginCounts)
-	}
+	// The per-origin gauge needs nothing here: it counts the cache's origins,
+	// which each protocol's pass has set (noteOrigins).
 	return errors.Join(errs...)
 }
 
@@ -1912,24 +1900,19 @@ type reconcileDiff struct {
 	toRemove    []rosClient.AddressEntry
 }
 
-// reconcileResult carries per-protocol reconciliation data used after processing.
-type reconcileResult struct {
-	originCounts map[string]int64
-}
-
 // reconcileProtocolAddresses applies the address-list diff for one RouterOS protocol.
-func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, decisions []*crowdsec.Decision, start time.Time) (reconcileResult, error) {
+func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, decisions []*crowdsec.Decision, start time.Time) error {
 	waitedBefore := m.pacing().Waited()
 	listName := m.getAddressListName(proto)
 	listed, err := m.ros.ListAddresses(ctx, proto, listName, "")
 	if err != nil {
 		if ctx.Err() != nil {
 			m.logger.Info().Str("proto", proto).Msg("shutdown stopped the address-list read of the reconciliation")
-			return reconcileResult{}, err
+			return err
 		}
 		m.logger.Error().Err(err).Str("proto", proto).Msg("error listing current addresses")
 		metrics.RecordError("find")
-		return reconcileResult{}, err
+		return err
 	}
 
 	listedAt := m.now()
@@ -1956,9 +1939,8 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	snapshotAt := listedAt.Add(-time.Since(start))
 	extended := m.extendShortEntries(ctx, proto, shortEntries(diff, live, snapshotAt, listedAt))
 	// The journal as it is now: a live decision noted since the pass planned
-	// has recorded its own origin, and recountActive records the one it
-	// counts.
-	m.noteOrigins(diff.shouldExist, m.liveFor(proto))
+	// has recorded its own origin, and recountActive fills in any it left.
+	m.noteOrigins(diff.shouldExist, m.liveFor(proto), nil)
 	m.recordReconciliationMetrics(metricsProto, len(diff.shouldExist), added, removed)
 
 	event := m.logger.Info().
@@ -1976,7 +1958,7 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	}
 	event.Msg("address reconciliation complete")
 
-	return reconcileResult{originCounts: originCounts(diff.shouldExist)}, addErr
+	return addErr
 }
 
 // passAdds is what a pass knows about the addresses it adds, for their log
@@ -2018,8 +2000,9 @@ func (c *changeLog) done(logger *zerolog.Logger, msg string) {
 // shortEntry is a listed entry whose timeout runs out before the longest
 // active decision on its address, and when that decision ends.
 type shortEntry struct {
-	entry rosClient.AddressEntry
-	want  time.Time
+	entry  rosClient.AddressEntry
+	want   time.Time
+	origin string // of the decision it is extended for
 }
 
 // shortEntries returns the entries of the pass's listing, taken at listedAt,
@@ -2043,7 +2026,7 @@ func shortEntries(diff reconcileDiff, live map[string]liveDuringPass, snapshotAt
 			want = snapshotAt.Add(decision.Duration)
 		}
 		if _, extend := extendedTimeout(listedAt, entryEnd(listedAt, entry.Timeout), want); extend {
-			short = append(short, shortEntry{entry: entry, want: want})
+			short = append(short, shortEntry{entry: entry, want: want, origin: decision.Origin})
 		}
 	}
 	return short
@@ -2090,7 +2073,7 @@ func (m *Manager) extendShortEntry(proto string, s shortEntry) (string, bool) {
 	updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, timeout)
 	switch {
 	case updateErr == nil:
-		m.noteExtended(s.entry.Address, s.entry.ID, m.now().Add(target)) // from the reply, as in ban
+		m.noteExtended(s.entry.Address, s.entry.ID, m.now().Add(target), s.origin) // from the reply, as in ban
 		return timeout, true
 	case errors.Is(updateErr, rosClient.ErrNotFound):
 		m.forgetEntry(s.entry.Address, s.entry.ID)
@@ -2129,9 +2112,10 @@ func (m *Manager) forgetEntry(addr, id string) {
 	delete(m.uncertain, addr)
 }
 
-// noteExtended records the new end of an entry a pass extended, unless the
-// live path has since given the address another entry or a later end.
-func (m *Manager) noteExtended(addr, id string, end time.Time) {
+// noteExtended records the new end of an entry a pass extended, and the
+// origin of the decision it now lasts for, unless the live path has since
+// given the address another entry or a later end.
+func (m *Manager) noteExtended(addr, id string, end time.Time, origin string) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
 	if cached, ok := m.addressCache[addr]; !ok || cached != id {
@@ -2141,6 +2125,7 @@ func (m *Manager) noteExtended(addr, id string, end time.Time) {
 		return
 	}
 	m.setEndLocked(addr, end)
+	m.setOriginLocked(addr, origin)
 }
 
 // buildReconcileDiff computes additions and removals from desired and current address state.
@@ -2334,6 +2319,8 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 	}
 	confirmed := confirmedEntries(toAdd, failed)
 	m.addEntriesToCache(proto, confirmed)
+	// The entries now last for the decisions the pass added them for.
+	m.noteOrigins(why.shouldExist, nil, confirmed)
 	m.markUncertain(proto, failed)
 	liveNow := m.liveFor(proto)
 	var changes changeLog
@@ -2473,63 +2460,142 @@ func (m *Manager) mayLastUntil(addr string, end time.Time) {
 func (m *Manager) dropEndLocked(addr string) {
 	delete(m.addressEnds, addr)
 	delete(m.mayLast, addr)
-	delete(m.addressOrigin, addr)
+	m.dropOriginLocked(addr)
+}
+
+// ipProto returns the RouterOS protocol of addr: "ipv6" for an IPv6 address.
+func ipProto(addr string) string {
+	if strings.Contains(addr, ":") {
+		return "ipv6"
+	}
+	return "ip"
+}
+
+// countIfLastsAsLong moves addr to d's origin when its entry, which needs no
+// longer timeout for d, ends within extendSlack of d: the entry lasts for d as
+// much as for the decision it was written for, which may be gone with no
+// deletion sent (deleted early, while d's address still had others).
+func (m *Manager) countIfLastsAsLong(addr string, d *crowdsec.Decision, now, end time.Time, endKnown bool) {
+	if endKnown && !end.IsZero() && d.Duration > 0 && !decisionEnd(now, d).Before(end.Add(-extendSlack)) {
+		m.countUnder(addr, d.Origin)
+	}
+}
+
+// keptTimeout splits AddAddress's KeptTimeoutError, which reports a success,
+// from err.
+func keptTimeout(err error) (*rosClient.KeptTimeoutError, error) {
+	if kept, ok := errors.AsType[*rosClient.KeptTimeoutError](err); ok {
+		return kept, nil
+	}
+	return nil, err
+}
+
+// countUnderUnlessKept is countUnder for an add, unless the entry kept a
+// longer timeout (kept): it lasts for another decision, whose origin stays,
+// and takes origin only if it had none.
+func (m *Manager) countUnderUnlessKept(addr, origin string, kept *rosClient.KeptTimeoutError) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if _, known := m.addressOrigin[addr]; kept == nil || !known {
+		m.setOriginLocked(addr, origin)
+	}
 }
 
 // countUnder records origin as the one addr counts under in the per-origin
-// active gauge. A fresh address counts there now; one already counted moves
-// there from the origin it counted under, when known and different: the
-// decision it held before ends with no expiry of its own, as the Local API
-// sends only the longest decision's. prev is that origin when the cache no
-// longer holds it (cachedState.ranOutOrigin).
-func (m *Manager) countUnder(addr, origin string, fresh bool, prev string) {
+// active gauge, moving it from the one it counted under: a ban's entry now
+// lasts for its decision. The decision it held before ends with no expiry of
+// its own, as the Local API sends only the longest decision's.
+func (m *Manager) countUnder(addr, origin string) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
+	m.setOriginLocked(addr, origin)
+}
+
+// noteOrigins records, for each address of shouldExist the cache holds (of
+// only, when given: the entries the pass added), the origin of the decision
+// the pass expects for it, but for the addresses with a decision in live,
+// which recorded their own (countUnder) and which recountActive completes
+// after the pass.
+func (m *Manager) noteOrigins(shouldExist map[string]*crowdsec.Decision, live map[string]liveDuringPass, only []rosClient.BulkEntry) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	set := func(addr string) {
+		if d := shouldExist[addr]; d != nil {
+			if _, noted := live[addr]; !noted {
+				m.setOriginLocked(addr, d.Origin)
+			}
+		}
+	}
+	if only != nil {
+		for _, e := range only {
+			// An entry that kept a longer timeout lasts for another
+			// decision, which recorded its own origin.
+			if !e.Kept {
+				set(rosClient.NormalizeAddress(e.Address, ipProto(e.Address)))
+			}
+		}
+		return
+	}
+	for addr := range shouldExist {
+		set(addr)
+	}
+}
+
+// noteMissingOrigins records, for each address of counted the cache holds
+// and has no origin for, its decision's origin.
+func (m *Manager) noteMissingOrigins(counted map[string]*crowdsec.Decision) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	for addr, d := range counted {
+		if _, known := m.addressOrigin[addr]; !known {
+			m.setOriginLocked(addr, d.Origin)
+		}
+	}
+}
+
+// setOriginLocked makes origin the one addr counts under, if the cache holds
+// addr, and writes the gauge of each origin whose count changed. cacheMu must
+// be held for writing.
+func (m *Manager) setOriginLocked(addr, origin string) {
+	if _, cached := m.addressCache[addr]; !cached {
+		return
+	}
+	if origin == "" {
+		origin = "unknown" // as metrics labels an empty origin
+	}
+	if old, had := m.addressOrigin[addr]; had {
+		if old == origin {
+			return
+		}
+		m.addOriginLocked(old, -1)
+	}
 	if m.addressOrigin == nil {
 		m.addressOrigin = make(map[string]string)
 	}
-	old, known := m.addressOrigin[addr]
-	if !known && prev != "" {
-		old, known = prev, true
-	}
 	m.addressOrigin[addr] = origin
-	switch {
-	case fresh:
-		metrics.IncrActiveDecisionsByOrigin(origin)
-	case known && old != origin:
-		metrics.DecrActiveDecisionsByOrigin(old)
-		metrics.IncrActiveDecisionsByOrigin(origin)
+	m.addOriginLocked(origin, 1)
+}
+
+// dropOriginLocked takes addr off the per-origin gauge. cacheMu must be held
+// for writing.
+func (m *Manager) dropOriginLocked(addr string) {
+	if old, had := m.addressOrigin[addr]; had {
+		delete(m.addressOrigin, addr)
+		m.addOriginLocked(old, -1)
 	}
 }
 
-// countedOrigin returns the origin addr counts under, or fallback when it is
-// not known.
-func (m *Manager) countedOrigin(addr, fallback string) string {
-	m.cacheMu.RLock()
-	defer m.cacheMu.RUnlock()
-	if origin, ok := m.addressOrigin[addr]; ok {
-		return origin
+// addOriginLocked adds delta to origin's count and writes its gauge.
+func (m *Manager) addOriginLocked(origin string, delta int64) {
+	if m.originCount == nil {
+		m.originCount = make(map[string]int64)
 	}
-	return fallback
-}
-
-// noteOrigins records, for each address of counted the cache holds, the
-// origin it is counted under: its decision's. An address with a live decision
-// in live is left to recountActive, which counts it after the pass.
-func (m *Manager) noteOrigins(counted map[string]*crowdsec.Decision, live map[string]liveDuringPass) {
-	m.cacheMu.Lock()
-	defer m.cacheMu.Unlock()
-	if m.addressOrigin == nil {
-		m.addressOrigin = make(map[string]string, len(counted))
+	m.originCount[origin] += delta
+	n := m.originCount[origin]
+	if n <= 0 {
+		delete(m.originCount, origin)
 	}
-	for addr, d := range counted {
-		if _, noted := live[addr]; noted {
-			continue
-		}
-		if _, cached := m.addressCache[addr]; cached {
-			m.addressOrigin[addr] = d.Origin
-		}
-	}
+	metrics.SetActiveDecisionsByOrigin(origin, n)
 }
 
 // ranOutSlack is how long after its cached end an entry is surely gone. The
@@ -2688,26 +2754,6 @@ func metricsProtoName(proto string) string {
 	return "ipv4"
 }
 
-// originCounts aggregates active decisions by CrowdSec origin label.
-func originCounts(shouldExist map[string]*crowdsec.Decision) map[string]int64 {
-	counts := map[string]int64{}
-	for _, decision := range shouldExist {
-		origin := decision.Origin
-		if origin == "" {
-			origin = "unknown"
-		}
-		counts[origin]++
-	}
-	return counts
-}
-
-// mergeOriginCounts accumulates source origin counts into target.
-func mergeOriginCounts(target, source map[string]int64) {
-	for origin, count := range source {
-		target[origin] += count
-	}
-}
-
 // enabledProtos returns the list of enabled protocol strings ("ip" and/or "ipv6").
 func (m *Manager) enabledProtos() []string {
 	var protos []string
@@ -2795,4 +2841,14 @@ func buildAddressComment(prefix string, d *crowdsec.Decision) string {
 	}
 	parts = append(parts, time.Now().UTC().Format("2006-01-02T15:04:05Z"))
 	return strings.Join(parts, "|") + " " + ruleSignature
+}
+
+// keptEnd returns when the entry a KeptTimeoutError reports ends, read at
+// now, which is after the lookup, so never earlier than the router's: the
+// zero time for no timeout. Without one (k nil) it is otherwise.
+func keptEnd(k *rosClient.KeptTimeoutError, now, otherwise time.Time) time.Time {
+	if k == nil {
+		return otherwise
+	}
+	return entryEnd(now, k.Timeout)
 }
