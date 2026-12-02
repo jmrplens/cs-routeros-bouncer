@@ -201,8 +201,9 @@ func runBouncer(args []string) {
 	// Graceful shutdown: remove firewall rules, close connections
 	mgr.Shutdown()
 
-	// Shutdown health/metrics server
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Shutdown health/metrics server. ctx is canceled by now: keep its
+	// values but not its cancellation, or the shutdown would get no time.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer shutdownCancel()
 	if shutdownErr := metricsSrv.Shutdown(shutdownCtx); shutdownErr != nil {
 		log.Error().Err(shutdownErr).Msg("error shutting down health/metrics server")

@@ -65,15 +65,21 @@
 	border-radius: var(--rb-radius);
 	background: var(--rb-surface-raised);
 	text-align: left;
-	transition:
-		border-color 0.2s ease,
-		box-shadow 0.2s ease,
-		transform 0.2s ease;
 }
 .flow-step:hover {
 	border-color: var(--rb-border-strong);
 	box-shadow: 0 0.75rem 1.5rem var(--rb-shadow);
-	transform: translateY(-2px);
+}
+@media (prefers-reduced-motion: no-preference) {
+	.flow-step {
+		transition:
+			border-color 0.2s ease,
+			box-shadow 0.2s ease,
+			transform 0.2s ease;
+	}
+	.flow-step:hover {
+		transform: translateY(-2px);
+	}
 }
 
 /* The ordinal is `aria-hidden` decoration — the <ol> already carries

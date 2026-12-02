@@ -114,10 +114,18 @@ pre {
 	background-color: var(--rb-code-copy-bg);
 	box-shadow: none;
 	opacity: 1;
-	transition:
-		opacity 0.2s ease,
-		background-color 0.2s ease,
-		transform 0.2s ease;
+}
+@media (prefers-reduced-motion: no-preference) {
+	.expressive-code .copy {
+		transition:
+			opacity 0.2s ease,
+			background-color 0.2s ease,
+			transform 0.2s ease;
+	}
+	.expressive-code .copy:hover,
+	.expressive-code .copy:focus-visible {
+		transform: translateY(-1px);
+	}
 }
 .expressive-code:hover .copy,
 .expressive-code:focus-within .copy {
@@ -127,7 +135,6 @@ pre {
 .expressive-code .copy:focus-visible {
 	background-color: var(--rb-code-copy-hover);
 	opacity: 1;
-	transform: translateY(-1px);
 }
 .expressive-code .copy button {
 	width: 1.625rem;
