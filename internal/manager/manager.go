@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -76,6 +77,11 @@ type Manager struct {
 	// (extendShortEntry) or a live ban (extendLive), from the check of the
 	// cache to its update, so a shorter one never overwrites a longer one.
 	extendMu sync.Mutex
+	// streamedID is the highest Local API decision id the stream has handed
+	// to the manager. A pass's decision above it has not come through the
+	// stream yet: the pass applies it first, and counts it as the stream
+	// would, under its own origin.
+	streamedID atomic.Int64
 	// uncertain holds addresses whose add failed without the router refusing
 	// it: the add may still have reached the router. They are not cached, so a
 	// live ban adds them, and an unban looks them up instead of skipping them.
@@ -314,6 +320,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		return nil
 	}
 
+	for _, d := range initialBans {
+		m.noteStreamed(d)
+	}
 	m.logInitialDecisions(initialBans, initialDeletes)
 	// The boot time the reboot checks compare against, read before the pass:
 	// a reboot during it removes what it adds. Without a reading, the pass's
@@ -449,9 +458,19 @@ func (m *Manager) startLAPIMetrics(ctx context.Context) {
 	m.logger.Info().Dur("interval", m.cfg.CrowdSec.LapiMetricsInterval).Msg("LAPI usage metrics reporting enabled")
 	go func() {
 		if runErr := lapiProvider.Run(ctx); runErr != nil {
-			m.logger.Warn().Err(runErr).Msg("LAPI metrics provider stopped")
+			m.logLAPIProviderStop(ctx, runErr)
 		}
 	}()
+}
+
+// logLAPIProviderStop logs why the LAPI metrics provider stopped: at debug
+// when the shutdown (ctx) stopped it, as a warning otherwise.
+func (m *Manager) logLAPIProviderStop(ctx context.Context, err error) {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		m.logger.Debug().Msg("LAPI metrics provider stopped")
+		return
+	}
+	m.logger.Warn().Err(err).Msg("LAPI metrics provider stopped")
 }
 
 // collectLAPIFirewallCounters refreshes RouterOS byte/packet counters for LAPI deltas.
@@ -1080,8 +1099,9 @@ func entryEnd(now time.Time, timeout string) time.Time {
 	return now.Add(time.Duration(rosClient.ParseMikroTikUptime(timeout) * float64(time.Second)))
 }
 
-// finishUnban records the cache eviction, metrics and log line shared by both
-// unban paths — the fast delete-by-cached-id and the FindAddress fallback.
+// finishUnban records the cache eviction, metrics and log line shared by the
+// unban paths — the fast delete-by-cached-id, the FindAddress fallback, and an
+// entry that ran out (ranOut), which made no call: its start is zero.
 // alreadyGone distinguishes "we deleted it" from "it had already expired",
 // which changes the log line but not the accounting: either way the address is
 // no longer enforced and the decision is settled. count records the decision's
@@ -1094,7 +1114,9 @@ func (m *Manager) finishUnban(d *crowdsec.Decision, addr, metricsProto, listName
 		metrics.DecrActiveDecisions(metricsProto)
 		metrics.DecrActiveDecisionsByOrigin(d.Origin)
 	}
-	metrics.ObserveOperationDuration("remove", time.Since(start))
+	if !start.IsZero() {
+		metrics.ObserveOperationDuration("remove", time.Since(start))
+	}
 
 	event := m.logger.Info().
 		Str("address", d.Value).
@@ -1141,6 +1163,16 @@ func (m *Manager) unban(d *crowdsec.Decision, count bool) (finished bool) {
 			Str("address", d.Value).
 			Msg("address not in cache, skipping unban (already expired or never added)")
 		return false
+	}
+
+	// An entry whose timeout has run out is gone: RouterOS drops it itself,
+	// so there is nothing to delete or look up. Most unbans are of these, as
+	// an entry gets the timeout of its decision, and the decision's deletion
+	// comes with the next stream pull after it expires.
+	if m.ranOut(addr, m.now()) {
+		m.logger.Debug().Str("address", d.Value).Msg("entry's timeout already ran out on the router, nothing to remove")
+		m.finishUnban(d, addr, metricsProto, listName, time.Time{}, true, count)
+		return true
 	}
 
 	// Delete by the cached id when there is one. This is the whole point of
@@ -1862,8 +1894,9 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	m.notePassDesired(proto, diff.shouldExist)
 	m.refreshAddressCache(proto, diff.currentMap, live, listedAt)
 	metricsProto := metricsProtoName(proto)
-	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd)
-	removed := m.removeStaleAddresses(ctx, proto, metricsProto, diff.toRemove)
+	ahead := aheadOfStream(proto, decisions, diff.toAdd, m.streamedID.Load())
+	added, addErr := m.addMissingAddresses(ctx, proto, listName, metricsProto, diff.toAdd, diff.shouldExist, ahead)
+	removed := m.removeStaleAddresses(ctx, proto, listName, metricsProto, diff.toRemove)
 	// The decisions' durations count from the snapshot, fetched just before
 	// start; listedAt's clock (m.now) is the one the cache's ends use.
 	snapshotAt := listedAt.Add(-time.Since(start))
@@ -1886,6 +1919,32 @@ func (m *Manager) reconcileProtocolAddresses(ctx context.Context, proto string, 
 	event.Msg("address reconciliation complete")
 
 	return reconcileResult{originCounts: originCounts(diff.shouldExist)}, addErr
+}
+
+// maxLoggedChanges is how many addresses a pass logs at info for each kind of
+// change (added, removed, extended) in each protocol. The rest go to debug,
+// with their count at info: a first pass against an empty router may add
+// tens of thousands.
+const maxLoggedChanges = 20
+
+// changeLog spreads one kind of a pass's per-address change lines between
+// info and debug (maxLoggedChanges).
+type changeLog struct{ logged int }
+
+// event returns the level the next change line logs at.
+func (c *changeLog) event(logger *zerolog.Logger) *zerolog.Event {
+	c.logged++
+	if c.logged > maxLoggedChanges {
+		return logger.Debug()
+	}
+	return logger.Info()
+}
+
+// done logs at info how many change lines went to debug, if any.
+func (c *changeLog) done(logger *zerolog.Logger, msg string) {
+	if more := c.logged - maxLoggedChanges; more > 0 {
+		logger.Info().Int("more", more).Msg(msg)
+	}
 }
 
 // shortEntry is a listed entry whose timeout runs out before the longest
@@ -1928,6 +1987,8 @@ func shortEntries(diff reconcileDiff, live map[string]liveDuringPass, snapshotAt
 // ban adds it again; the next pass adds it if its decision is still active.
 func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []shortEntry) int {
 	extended := 0
+	var changes changeLog
+	defer changes.done(&m.logger, "reconciliation extended more address timeouts")
 	for _, s := range short {
 		if ctx.Err() != nil {
 			break
@@ -1936,37 +1997,40 @@ func (m *Manager) extendShortEntries(ctx context.Context, proto string, short []
 		if err != nil {
 			break
 		}
-		if m.extendShortEntry(proto, s) {
+		if timeout, ok := m.extendShortEntry(proto, s); ok {
 			extended++
+			changes.event(&m.logger).Str("address", s.entry.Address).Str("from", s.entry.Timeout).Str("timeout", timeout).Msg("reconciliation extended address timeout")
 		}
 		release()
 	}
 	return extended
 }
 
-// extendShortEntry extends one short entry, and reports whether it did. It
+// extendShortEntry extends one short entry, and reports the timeout it set and
+// whether it did. It
 // holds extendMu from its check of the cache to its update of it, so a live
 // ban's extension (extendLive) is never cut by a shorter one from the pass.
-func (m *Manager) extendShortEntry(proto string, s shortEntry) bool {
+func (m *Manager) extendShortEntry(proto string, s shortEntry) (string, bool) {
 	m.extendMu.Lock()
 	defer m.extendMu.Unlock()
 	now := m.now()
 	target := targetTimeout(now, s.want)
 	if target <= 0 || !m.stillShort(s.entry.Address, s.entry.ID, now.Add(target)) {
-		return false
+		return "", false
 	}
-	updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, rosClient.DurationToMikroTik(target))
+	timeout := rosClient.DurationToMikroTik(target)
+	updateErr := m.ros.UpdateAddressTimeout(proto, s.entry.ID, timeout)
 	switch {
 	case updateErr == nil:
 		m.noteExtended(s.entry.Address, s.entry.ID, now.Add(target))
-		return true
+		return timeout, true
 	case errors.Is(updateErr, rosClient.ErrNotFound):
 		m.forgetEntry(s.entry.Address, s.entry.ID)
 	default:
 		m.logger.Warn().Err(updateErr).Str("address", s.entry.Address).Msg("reconcile: error extending address timeout")
 		metrics.RecordError("update")
 	}
-	return false
+	return "", false
 }
 
 // stillShort reports whether the pass should still extend addr's entry id to
@@ -2158,8 +2222,11 @@ func (m *Manager) refreshAddressCache(proto string, currentMap map[string]rosCli
 }
 
 // addMissingAddresses bulk-adds missing entries and records reconciliation
-// metrics. It returns the add error unless ctx is done.
-func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metricsProto string, toAdd []rosClient.BulkEntry) (int, error) {
+// metrics. An address ahead of the stream (aheadOfStream) counts under its
+// decision's origin, as its live ban will find it cached and count nothing;
+// any other is one the router lost, and counts under "reconcile". It returns
+// the add error unless ctx is done.
+func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metricsProto string, toAdd []rosClient.BulkEntry, shouldExist map[string]*crowdsec.Decision, ahead map[string]bool) (int, error) {
 	if len(toAdd) == 0 {
 		return 0, nil
 	}
@@ -2171,11 +2238,24 @@ func (m *Manager) addMissingAddresses(ctx context.Context, proto, listName, metr
 	case addErr != nil:
 		m.logger.Warn().Err(addErr).Str("proto", proto).Str("list", listName).Int("unconfirmed", len(failed)).Msg("some addresses failed to add during reconciliation")
 	}
-	m.addEntriesToCache(proto, confirmedEntries(toAdd, failed))
+	confirmed := confirmedEntries(toAdd, failed)
+	m.addEntriesToCache(proto, confirmed)
 	m.markUncertain(proto, failed)
-	for range added {
-		metrics.RecordDecision("ban", metricsProto, "reconcile")
+	var changes changeLog
+	for _, entry := range confirmed {
+		addr := rosClient.NormalizeAddress(entry.Address, proto)
+		origin := "reconcile"
+		event := changes.event(&m.logger).Str("address", entry.Address).Str("list", listName).Str("timeout", entry.Timeout)
+		if d := shouldExist[addr]; d != nil {
+			if ahead[addr] {
+				origin = d.Origin
+			}
+			event = event.Str("origin", d.Origin).Str("scenario", d.Scenario)
+		}
+		event.Bool("ahead_of_stream", ahead[addr]).Msg("reconciliation added address")
+		metrics.RecordDecision("ban", metricsProto, origin)
 	}
+	changes.done(&m.logger, "reconciliation added more addresses")
 	metrics.ObserveOperationDuration("bulk_add", time.Since(addStart))
 	m.logger.Info().Str("method", m.bulkAddMethod()).Int("added", added).Dur("elapsed", time.Since(addStart)).Msg("bulk add complete")
 	if addErr != nil && ctx.Err() == nil {
@@ -2274,6 +2354,27 @@ func (m *Manager) knownAddress(addr string) (id string, known bool) {
 	return id, cached || uncertain
 }
 
+// ranOutSlack is how long after its cached end an entry is surely gone. The
+// cached end can come before the router's by the round trip of the add, and
+// by under a second when it comes from a listing, which prints whole seconds.
+const ranOutSlack = 2 * time.Second
+
+// ranOut reports whether the cached entry of addr has run out by now, so
+// RouterOS has dropped it. An address whose add is uncertain, whose end is
+// unknown or whose entry has no timeout has not.
+func (m *Manager) ranOut(addr string, now time.Time) bool {
+	m.cacheMu.RLock()
+	defer m.cacheMu.RUnlock()
+	if _, uncertain := m.uncertain[addr]; uncertain {
+		return false
+	}
+	if _, cached := m.addressCache[addr]; !cached {
+		return false
+	}
+	end, known := m.addressEnds[addr]
+	return known && !end.IsZero() && now.After(end.Add(ranOutSlack))
+}
+
 // cacheAddressUntil records addr as on the router under the entry id, ending
 // at end (the zero time: no timeout).
 func (m *Manager) cacheAddressUntil(addr, id string, end time.Time) {
@@ -2302,10 +2403,16 @@ func (m *Manager) forgetAddress(addr string) {
 }
 
 // removeStaleAddresses removes obsolete RouterOS entries and records reconciliation metrics.
-func (m *Manager) removeStaleAddresses(ctx context.Context, proto, metricsProto string, toRemove []rosClient.AddressEntry) int {
+func (m *Manager) removeStaleAddresses(ctx context.Context, proto, listName, metricsProto string, toRemove []rosClient.AddressEntry) int {
 	if len(toRemove) == 0 || ctx.Err() != nil {
 		return 0
 	}
+	var changes changeLog
+	for _, entry := range toRemove {
+		// timeout is what the entry had left when the pass listed it.
+		changes.event(&m.logger).Str("address", entry.Address).Str("list", listName).Str("timeout", entry.Timeout).Msg("reconciliation removing address")
+	}
+	changes.done(&m.logger, "reconciliation removing more addresses")
 	removeStart := time.Now()
 	removed := m.removeAddresses(ctx, proto, toRemove)
 	m.removeEntriesFromCache(toRemove)

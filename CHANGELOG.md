@@ -1,3 +1,19 @@
+## [Unreleased]
+
+### Added
+
+- **A reconciliation logs each address it changes**: `reconciliation added address` (with the decision's origin, scenario and timeout, and whether it was `ahead_of_stream`), `reconciliation removing address` (with the timeout the entry had left) and `reconciliation extended address timeout` (with both timeouts). Until now a pass logged only its counts, so the address behind an `"added":1` could not be told from the log. The first 20 lines of each kind per protocol and pass are at info, the rest at debug with their count at info, so a first pass that fills an empty router does not flood the log.
+
+### Changed
+
+- **`crowdsec_bouncer_decisions_total{origin="reconcile"}` counts only what a pass re-applies**: a decision newer than the stream's last pull reaches the periodic snapshot first, so the pass added it and counted it under `reconcile`, and its live ban a few seconds later found it cached and counted nothing: the decision never showed under its own origin. The bouncer now keeps the highest Local API decision id the stream has handed over, and an address all of whose decisions are above it counts under its decision's origin instead. In a CHR lab run, a decision the snapshot listed 60 s before the stream counted once, under `crowdsec`, and an entry removed on the router by hand counted under `reconcile`.
+- **The LAPI usage-metrics provider's stop at shutdown is logged at debug**, not as a warning: `context canceled` there is the shutdown, not a failure. Any other stop is still a warning.
+
+### Fixed
+
+- **An unban of an entry that already ran out makes no router call, and counts**: an entry's timeout is its decision's, so most unbans arrive after RouterOS has dropped the entry. The bouncer now keeps when each cached entry ends, and settles such an unban without a call (with two seconds of slack). Before, it deleted by id and got `no such item`, or, for an entry a bulk script added (no id), looked it up with a walk of the whole address list (about 1.15 s against 22,000 entries on an RB5009) and then did not count the unban, which left the active-decision gauges one too high until the next pass, for ever with `reconciliation_interval: 0`.
+- **SonarCloud findings**: the documentation site's hover lifts move only without `prefers-reduced-motion: reduce`, and the metrics server's shutdown timeout derives from the run's context (`context.WithoutCancel`).
+
 ## [1.9.2] - 2026-12-02
 
 ### Changed

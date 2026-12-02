@@ -1,0 +1,432 @@
+package manager
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
+
+	"github.com/jmrplens/cs-routeros-bouncer/internal/crowdsec"
+	ros "github.com/jmrplens/cs-routeros-bouncer/internal/routeros"
+)
+
+// decisionCount reads crowdsec_bouncer_decisions_total for the labels from the
+// default registry the metrics package registers with.
+func decisionCount(t *testing.T, action, proto, origin string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != "crowdsec_bouncer_decisions_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["action"] == action && labels["proto"] == proto && labels["origin"] == origin {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// logLines decodes the JSON lines of a test logger's buffer.
+func logLines(t *testing.T, buf *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var lines []map[string]any
+	for raw := range strings.SplitSeq(strings.TrimSpace(buf.String()), "\n") {
+		if raw == "" {
+			continue
+		}
+		var line map[string]any
+		if err := json.Unmarshal([]byte(raw), &line); err != nil {
+			t.Fatalf("log line %q: %v", raw, err)
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// linesWith returns the lines whose message is msg.
+func linesWith(lines []map[string]any, msg string) []map[string]any {
+	var out []map[string]any
+	for _, l := range lines {
+		if l["message"] == msg {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// --- unban of an entry that already ran out ---------------------------------
+
+// TestUnban_RanOutMakesNoCall verifies that the unban of an address whose
+// cached entry ran out more than ranOutSlack ago settles the decision without
+// a call to the router: RouterOS has dropped the entry itself.
+func TestUnban_RanOutMakesNoCall(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(-ranOutSlack-time.Second))
+	before := decisionCount(t, "unban", "ipv4", "insight-ranout")
+
+	if !mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Origin: "insight-ranout"}, true) {
+		t.Fatal("expected the unban to be finished")
+	}
+	if len(mock.removeAddressCalls) != 0 || len(mock.findAddressCalls) != 0 {
+		t.Fatalf("expected no router call, got removes %+v, finds %+v", mock.removeAddressCalls, mock.findAddressCalls)
+	}
+	if _, known := mgr.knownAddress("10.0.0.1"); known {
+		t.Fatal("expected the address to leave the cache")
+	}
+	if got := decisionCount(t, "unban", "ipv4", "insight-ranout") - before; got != 1 {
+		t.Fatalf("expected the unban counted once, got %v", got)
+	}
+}
+
+// TestUnban_NotRanOutRemoves verifies the unbans that still call the router:
+// an entry within ranOutSlack of its end, one without a timeout, one whose end
+// is unknown, and an address whose add is uncertain.
+func TestUnban_NotRanOutRemoves(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	for name, setup := range map[string]func(m *Manager){
+		"within slack":  func(m *Manager) { m.cacheAddressUntil("10.0.0.1", "*5", now.Add(-time.Second)) },
+		"still running": func(m *Manager) { m.cacheAddressUntil("10.0.0.1", "*5", now.Add(time.Hour)) },
+		"no timeout":    func(m *Manager) { m.cacheAddressUntil("10.0.0.1", "*5", time.Time{}) },
+		"end unknown":   func(m *Manager) { m.addressCache["10.0.0.1"] = "*5" },
+		"uncertain": func(m *Manager) {
+			m.cacheAddressUntil("10.0.0.1", "*5", now.Add(-time.Hour))
+			m.markUncertain("ip", []ros.BulkEntry{{Address: "10.0.0.1"}})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := &mockROS{findAddressEntry: &ros.AddressEntry{ID: "*5", Address: "10.0.0.1"}}
+			mgr := newTestManager(mock, baseConfig())
+			mgr.clock = func() time.Time { return now }
+			setup(mgr)
+
+			mgr.unban(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1"}, true)
+
+			if len(mock.removeAddressCalls) == 0 {
+				t.Fatal("expected the unban to remove the entry on the router")
+			}
+		})
+	}
+}
+
+// TestRanOut_AfterPassListing verifies that an end the pass read from the
+// router's listing counts: an entry listed with 30 s left has run out once
+// they and the slack have passed, and not before.
+func TestRanOut_AfterPassListing(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "30s", Comment: "crowdsec-bouncer|a"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.clock = func() time.Time { return now }
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.1", Duration: 30 * time.Second},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	if mgr.ranOut("10.0.0.1", now.Add(30*time.Second)) {
+		t.Fatal("ran out at its end, before the slack")
+	}
+	if !mgr.ranOut("10.0.0.1", now.Add(30*time.Second+ranOutSlack+time.Millisecond)) {
+		t.Fatal("expected it to have run out after its end and the slack")
+	}
+}
+
+// TestUnban_LiveExtensionKeepsEntry verifies that an entry a longer live ban
+// extended is not taken as run out at its first end: the unban of the shorter
+// decision then still goes to the router.
+func TestUnban_LiveExtensionKeepsEntry(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	mock := &mockROS{}
+	mgr := newTestManager(mock, baseConfig())
+	mgr.clock = func() time.Time { return now }
+	mgr.cacheAddressUntil("10.0.0.1", "*5", now.Add(time.Minute))
+	mgr.handleBan(&crowdsec.Decision{Proto: "ip", Value: "10.0.0.1", Duration: time.Hour})
+
+	now = now.Add(10 * time.Minute)
+	if mgr.ranOut("10.0.0.1", now) {
+		t.Fatal("the extended entry is still running")
+	}
+}
+
+// --- attribution of a pass's adds -------------------------------------------
+
+// TestAheadOfStream verifies which of a pass's adds are ahead of the stream:
+// those all of whose decisions have ids above what the stream handed over.
+func TestAheadOfStream(t *testing.T) {
+	decisions := []*crowdsec.Decision{
+		{ID: 90, Proto: "ip", Value: "10.0.0.1"},  // streamed
+		{ID: 120, Proto: "ip", Value: "10.0.0.2"}, // new
+		{ID: 80, Proto: "ip", Value: "10.0.0.3"},  // streamed, and
+		{ID: 130, Proto: "ip", Value: "10.0.0.3"}, // a new one on the same address
+		{ID: 0, Proto: "ip", Value: "10.0.0.4"},   // no id: counts as streamed
+		{ID: 140, Proto: "ipv6", Value: "10.0.0.1"},
+	}
+	toAdd := []ros.BulkEntry{{Address: "10.0.0.1"}, {Address: "10.0.0.2"}, {Address: "10.0.0.3"}, {Address: "10.0.0.4"}}
+
+	got := aheadOfStream("ip", decisions, toAdd, 100)
+
+	want := map[string]bool{"10.0.0.1": false, "10.0.0.2": true, "10.0.0.3": false, "10.0.0.4": false}
+	for addr, ahead := range want {
+		if got[addr] != ahead {
+			t.Errorf("%s: ahead %v, want %v", addr, got[addr], ahead)
+		}
+	}
+	if aheadOfStream("ip", decisions, nil, 100) != nil {
+		t.Error("expected nil for no adds")
+	}
+}
+
+// TestNoteStreamed_KeepsHighest verifies that the stream's mark only moves
+// up, and ignores decisions without an id and nil ones.
+func TestNoteStreamed_KeepsHighest(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	for _, id := range []int64{5, 9, 7, 0} {
+		mgr.noteStreamed(&crowdsec.Decision{ID: id})
+	}
+	mgr.noteStreamed(nil)
+	if got := mgr.streamedID.Load(); got != 9 {
+		t.Fatalf("expected 9, got %d", got)
+	}
+}
+
+// TestReconcile_AttributesAdds verifies that a pass counts an address ahead of
+// the stream under its decision's origin, as its live ban will find it cached,
+// and one the router lost under "reconcile", and logs each with its reason.
+func TestReconcile_AttributesAdds(t *testing.T) {
+	var logs bytes.Buffer
+	mock := &mockROS{bulkAddCount: 2}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.logger = zerolog.New(&logs)
+	mgr.noteStreamed(&crowdsec.Decision{ID: 100})
+	lostBefore := decisionCount(t, "ban", "ipv4", "reconcile")
+	newBefore := decisionCount(t, "ban", "ipv4", "insight-new")
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{ID: 50, Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Origin: "insight-lost", Scenario: "s1"},
+		{ID: 150, Proto: "ip", Value: "10.0.0.2", Duration: time.Hour, Origin: "insight-new", Scenario: "s2"},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	if got := decisionCount(t, "ban", "ipv4", "reconcile") - lostBefore; got != 1 {
+		t.Errorf("expected the lost address under reconcile once, got %v", got)
+	}
+	if got := decisionCount(t, "ban", "ipv4", "insight-new") - newBefore; got != 1 {
+		t.Errorf("expected the new address under its origin once, got %v", got)
+	}
+	if got := decisionCount(t, "ban", "ipv4", "insight-lost"); got != 0 {
+		t.Errorf("expected nothing under the lost decision's origin, got %v", got)
+	}
+	added := linesWith(logLines(t, &logs), "reconciliation added address")
+	if len(added) != 2 {
+		t.Fatalf("expected two added lines, got %v", added)
+	}
+	for _, l := range added {
+		want := l["address"] == "10.0.0.2"
+		if l["ahead_of_stream"] != want || l["level"] != "info" || l["timeout"] != "1h" {
+			t.Errorf("unexpected line %v", l)
+		}
+	}
+}
+
+// TestReconcile_AheadThenLiveBanCountsOnce verifies the whole of an address
+// ahead of the stream: the pass adds and counts it, and its live ban, coming
+// after the pass, finds it cached and counts nothing more.
+func TestReconcile_AheadThenLiveBanCountsOnce(t *testing.T) {
+	mock := &mockROS{bulkAddCount: 1}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	d := &crowdsec.Decision{ID: 7, Proto: "ip", Value: "10.0.0.9", Duration: time.Hour, Origin: "insight-once"}
+	before := decisionCount(t, "ban", "ipv4", "insight-once")
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{d}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	streamed := *d
+	streamed.Duration = time.Hour - time.Second // its live ban, a pull later
+	mgr.liveBan(&streamed)
+
+	if got := decisionCount(t, "ban", "ipv4", "insight-once") - before; got != 1 {
+		t.Fatalf("expected the decision counted once, got %v", got)
+	}
+	if len(mock.addAddressCalls) != 0 || len(mock.updateTimeoutCalls) != 0 {
+		t.Fatalf("expected the live ban to write nothing, got adds %+v, updates %+v", mock.addAddressCalls, mock.updateTimeoutCalls)
+	}
+}
+
+// --- per-address change lines -----------------------------------------------
+
+// TestReconcile_LogsRemovalsAndExtensions verifies the lines of an address a
+// pass removes, with what its entry had left, and of one it extends, with
+// both timeouts.
+func TestReconcile_LogsRemovalsAndExtensions(t *testing.T) {
+	var logs bytes.Buffer
+	mock := &mockROS{listAddresses: []ros.AddressEntry{
+		{ID: "*1", Address: "10.0.0.1", Timeout: "5m", Comment: "crowdsec-bouncer|a"},
+		{ID: "*2", Address: "10.0.0.2", Timeout: "1h", Comment: "crowdsec-bouncer|b"},
+	}}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.logger = zerolog.New(&logs)
+
+	if err := mgr.reconcileAddresses(context.Background(), []*crowdsec.Decision{
+		{Proto: "ip", Value: "10.0.0.2", Duration: 24 * time.Hour},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	lines := logLines(t, &logs)
+	removed := linesWith(lines, "reconciliation removing address")
+	if len(removed) != 1 || removed[0]["address"] != "10.0.0.1" || removed[0]["timeout"] != "5m" {
+		t.Fatalf("unexpected removal lines %v", removed)
+	}
+	extended := linesWith(lines, "reconciliation extended address timeout")
+	if len(extended) != 1 || extended[0]["address"] != "10.0.0.2" || extended[0]["from"] != "1h" {
+		t.Fatalf("unexpected extension lines %v", extended)
+	}
+	timeoutWithin(t, extended[0]["timeout"].(string), 24*time.Hour-time.Minute, 24*time.Hour)
+}
+
+// TestReconcile_CapsChangeLines verifies that a pass with many changes of one
+// kind logs the first maxLoggedChanges at info, the rest at debug, and their
+// count at info.
+func TestReconcile_CapsChangeLines(t *testing.T) {
+	var logs bytes.Buffer
+	n := maxLoggedChanges + 5
+	decisions := make([]*crowdsec.Decision, 0, n)
+	for i := range n {
+		decisions = append(decisions, &crowdsec.Decision{Proto: "ip", Value: fmt.Sprintf("10.0.1.%d", i), Duration: time.Hour})
+	}
+	mock := &mockROS{bulkAddCount: n}
+	mgr := newTestManager(mock, ipv4OnlyConfig())
+	mgr.logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+
+	if err := mgr.reconcileAddresses(context.Background(), decisions); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	lines := logLines(t, &logs)
+	info, debug := 0, 0
+	for _, l := range linesWith(lines, "reconciliation added address") {
+		switch l["level"] {
+		case "info":
+			info++
+		case "debug":
+			debug++
+		}
+	}
+	if info != maxLoggedChanges || debug != 5 {
+		t.Fatalf("expected %d info and 5 debug lines, got %d and %d", maxLoggedChanges, info, debug)
+	}
+	more := linesWith(lines, "reconciliation added more addresses")
+	if len(more) != 1 || more[0]["more"] != float64(5) || more[0]["level"] != "info" {
+		t.Fatalf("unexpected summary %v", more)
+	}
+}
+
+// TestChangeLog_NoSummaryWithinCap verifies that a pass within the cap logs
+// no summary line.
+func TestChangeLog_NoSummaryWithinCap(t *testing.T) {
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+	var c changeLog
+	for range maxLoggedChanges {
+		c.event(&logger).Msg("x")
+	}
+	c.done(&logger, "more")
+	if got := len(linesWith(logLines(t, &logs), "more")); got != 0 {
+		t.Fatalf("expected no summary, got %d", got)
+	}
+}
+
+// --- the LAPI metrics provider at shutdown ----------------------------------
+
+// TestLAPIProviderStopLevel verifies the level of the provider's stop line: a
+// stop the shutdown caused is no warning, any other is.
+func TestLAPIProviderStopLevel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, tc := range map[string]struct {
+		ctx   context.Context
+		err   error
+		level string
+	}{
+		"shutdown":     {ctx, context.Canceled, "debug"},
+		"other error":  {context.Background(), errors.New("boom"), "warn"},
+		"other at end": {ctx, errors.New("boom"), "warn"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			mgr := newTestManager(&mockROS{}, baseConfig())
+			mgr.logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+
+			mgr.logLAPIProviderStop(tc.ctx, tc.err)
+
+			lines := linesWith(logLines(t, &logs), "LAPI metrics provider stopped")
+			if len(lines) != 1 || lines[0]["level"] != tc.level {
+				t.Fatalf("expected one %s line, got %v", tc.level, lines)
+			}
+		})
+	}
+}
+
+// TestLiveBan_NotesStreamed verifies that a live ban moves the stream's mark,
+// so a pass after it counts its decision as one the stream handed over.
+func TestLiveBan_NotesStreamed(t *testing.T) {
+	mgr := newTestManager(&mockROS{}, baseConfig())
+	mgr.liveBan(&crowdsec.Decision{ID: 42, Proto: "ip", Value: "10.0.0.1", Duration: time.Hour})
+	if got := mgr.streamedID.Load(); got != 42 {
+		t.Fatalf("expected 42, got %d", got)
+	}
+}
+
+// TestStart_InitialBansNoteStreamed verifies that the bans the stream sent at
+// startup move the stream's mark before the periodic passes start.
+func TestStart_InitialBansNoteStreamed(t *testing.T) {
+	setTestInitialCollectionTimings(t, time.Millisecond, time.Millisecond)
+	stream := &mockStream{
+		RunFunc: func(ctx context.Context, banCh, deleteCh chan<- *crowdsec.Decision) error {
+			banCh <- &crowdsec.Decision{ID: 31, Proto: "ip", Value: "10.0.0.1", Duration: time.Hour, Type: "ban"}
+			banCh <- &crowdsec.Decision{ID: 77, Proto: "ip", Value: "10.0.0.2", Duration: time.Hour, Type: "ban"}
+			<-ctx.Done()
+			return nil
+		},
+	}
+	cfg := baseConfig()
+	cfg.CrowdSec.ReconciliationInterval = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr := newTestManagerWithStream(&mockROS{identityName: "R", maxSessions: 20}, stream, cfg)
+	var seen int64
+	stream.ActiveDecisionsFunc = func(context.Context) ([]*crowdsec.Decision, error) {
+		seen = mgr.streamedID.Load()
+		cancel()
+		return nil, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- mgr.Start(ctx) }()
+	if err := waitForManagerResult(t, errCh); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if seen != 77 {
+		t.Fatalf("expected the first periodic pass to see 77, got %d", seen)
+	}
+}

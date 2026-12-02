@@ -105,6 +105,7 @@ func TestParseDurationCrowdSecFormat(t *testing.T) {
 // is correctly converted to the internal Decision type.
 func TestParseDecisionValid(t *testing.T) {
 	d := parseDecision(&models.Decision{
+		ID:       4242,
 		Duration: new("4h"),
 		Origin:   new("crowdsec"),
 		Scenario: new("ssh-bf"),
@@ -115,6 +116,9 @@ func TestParseDecisionValid(t *testing.T) {
 
 	if d == nil {
 		t.Fatal("expected non-nil decision")
+	}
+	if d.ID != 4242 {
+		t.Errorf("expected id 4242, got %d", d.ID)
 	}
 	if d.Value != "1.2.3.4" {
 		t.Errorf("expected value '1.2.3.4', got '%s'", d.Value)

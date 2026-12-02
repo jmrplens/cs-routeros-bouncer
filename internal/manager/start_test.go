@@ -1288,7 +1288,7 @@ func TestAddMissingAddresses_ShutdownIsNoWarning(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	mgr.addMissingAddresses(ctx, "ip", "list", "ipv4", []ros.BulkEntry{{Address: "1.1.1.1"}, {Address: "2.2.2.2"}})
+	mgr.addMissingAddresses(ctx, "ip", "list", "ipv4", []ros.BulkEntry{{Address: "1.1.1.1"}, {Address: "2.2.2.2"}}, nil, nil)
 
 	if strings.Contains(logs.String(), "failed to add") || !strings.Contains(logs.String(), "shutdown stopped the adds") {
 		t.Fatalf("expected one shutdown line and no add failure, got %s", logs.String())

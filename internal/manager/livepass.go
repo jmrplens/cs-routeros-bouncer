@@ -96,6 +96,7 @@ func (m *Manager) markSettled(e *liveDuringPass) {
 // liveBan is the decision loop's ban: noted for the running pass, if any,
 // then applied as handleBan applies it.
 func (m *Manager) liveBan(d *crowdsec.Decision) (reconcileOwed bool) {
+	m.noteStreamed(d)
 	e := m.noteLive(d, true)
 	switch m.ban(d, true) {
 	case banAdded:
@@ -234,4 +235,42 @@ func (m *Manager) dropPassJournal() {
 	m.passMu.Lock()
 	defer m.passMu.Unlock()
 	m.passLive, m.passDesired = nil, nil
+}
+
+// noteStreamed records that the stream has handed d to the manager: no pass
+// counts its id, or a lower one, as ahead of the stream any more.
+func (m *Manager) noteStreamed(d *crowdsec.Decision) {
+	if d == nil {
+		return
+	}
+	for {
+		seen := m.streamedID.Load()
+		if d.ID <= seen || m.streamedID.CompareAndSwap(seen, d.ID) {
+			return
+		}
+	}
+}
+
+// aheadOfStream returns the addresses of toAdd none of whose decisions in
+// the pass's snapshot the stream had handed over at streamed: the pass adds
+// them before their live ban, which then finds them cached. A decision
+// without an id counts as handed over.
+func aheadOfStream(proto string, decisions []*crowdsec.Decision, toAdd []rosClient.BulkEntry, streamed int64) map[string]bool {
+	if len(toAdd) == 0 {
+		return nil
+	}
+	ahead := make(map[string]bool, len(toAdd))
+	for _, entry := range toAdd {
+		ahead[rosClient.NormalizeAddress(entry.Address, proto)] = true
+	}
+	for _, d := range decisions {
+		if d.Proto != proto || d.ID > streamed {
+			continue
+		}
+		addr := rosClient.NormalizeAddress(d.Value, proto)
+		if ahead[addr] {
+			ahead[addr] = false
+		}
+	}
+	return ahead
 }
