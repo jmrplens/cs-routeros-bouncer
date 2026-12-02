@@ -83,7 +83,7 @@ export function getFirstCommitDate(relativePath) {
 		).trim();
 		// --follow can list several "A" commits after renames; the oldest is last.
 		const lines = output.split("\n").filter(Boolean);
-		date = lines.length > 0 ? lines[lines.length - 1] : undefined;
+		date = lines.at(-1);
 	} catch {
 		date = undefined;
 	}

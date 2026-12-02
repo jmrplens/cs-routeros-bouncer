@@ -55,16 +55,24 @@
 	box-shadow: 0 0.75rem 1.5rem var(--rb-shadow);
 	font-weight: 700;
 	letter-spacing: 0;
-	transition:
-		transform 0.15s ease,
-		box-shadow 0.15s ease,
-		background-color 0.15s ease;
 }
 
 .hero .actions a.primary:hover {
 	background: var(--sl-color-accent-high);
 	box-shadow: 0 1rem 2rem var(--rb-shadow);
-	transform: translateY(-1px);
+}
+
+/* The lift and its easing are motion: only for who has not asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+	.hero .actions a.primary {
+		transition:
+			transform 0.15s ease,
+			box-shadow 0.15s ease,
+			background-color 0.15s ease;
+	}
+	.hero .actions a.primary:hover {
+		transform: translateY(-1px);
+	}
 }
 
 .hero .actions a.minimal {
@@ -106,18 +114,25 @@
 .card,
 .link-card {
 	border-radius: var(--rb-radius);
-	transition:
-		border-color 0.2s ease,
-		box-shadow 0.2s ease,
-		transform 0.2s ease;
 }
 .card:hover {
 	box-shadow: 0 0.25rem 0.75rem var(--rb-shadow);
-	transform: translateY(-2px);
 }
 .link-card:hover {
 	border-color: var(--rb-border-strong);
 	box-shadow: 0 0.125rem 0.5rem var(--rb-shadow);
+}
+@media (prefers-reduced-motion: no-preference) {
+	.card,
+	.link-card {
+		transition:
+			border-color 0.2s ease,
+			box-shadow 0.2s ease,
+			transform 0.2s ease;
+	}
+	.card:hover {
+		transform: translateY(-2px);
+	}
 }
 
 /* ------------------------------------------------------------------
