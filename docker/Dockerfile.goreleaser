@@ -1,6 +1,6 @@
 # The image's files are put together on the build platform: Alpine has no
 # linux/arm/v5 image, and the stage below runs no code of the target platform.
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS rootfs
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS rootfs
 
 COPY --from=busybox:1.38-uclibc /etc/passwd /etc/group /rootfs/etc/
 
