@@ -29,10 +29,10 @@
     "charts:check": "node scripts/render-perf-charts.mjs --check"
   },
   "dependencies": {
-    "@astrojs/markdown-remark": "^7.3.10",
+    "@astrojs/markdown-remark": "^7.4.0",
     "@astrojs/sitemap": "^3.7.7",
     "@astrojs/starlight": "^0.43.2",
-    "astro": "^7.4.14",
+    "astro": "^7.5.0",
     "rehype-mermaid": "^3.0.0",
     "sharp": "^0.35.6"
   },
@@ -42,16 +42,16 @@
     "eslint": "^10.16.0",
     "eslint-plugin-astro": "^3.2.3",
     "globals": "^17.15.0",
-    "html-validate": "^11.24.0",
+    "html-validate": "^11.28.0",
     "markdownlint-cli2": "0.24.2",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-mdx": "3.0.0",
     "micromark-extension-mdxjs": "3.0.0",
-    "playwright": "^1.65.2",
-    "prettier": "^3.10.1",
+    "playwright": "^1.66.0",
+    "prettier": "^3.10.2",
     "prettier-plugin-astro": "^1.1.2",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.74.0",
+    "typescript-eslint": "^8.75.0",
     "yaml": "2.9.1"
   }
 }
